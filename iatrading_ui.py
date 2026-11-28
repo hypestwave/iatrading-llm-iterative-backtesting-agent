@@ -142,8 +142,8 @@ class IATradingUI(tk.Tk):
 
         log_panel = self._panel(outer, "Registro de actividad", "Mensajes en vivo: inicio, acciones, resultados y errores.")
         log_panel.pack(fill="both", expand=True)
-        log_wrap = tk.Frame(log_panel, bg=COLORES["panel"], padx=14, pady=(0, 14))
-        log_wrap.pack(fill="both", expand=True)
+        log_wrap = tk.Frame(log_panel, bg=COLORES["panel"], padx=14, pady=0)
+        log_wrap.pack(fill="both", expand=True, pady=(0, 14))
         self.log = tk.Text(log_wrap, bg="#0d131a", fg="#c7d5e4", insertbackground="white", relief="flat",
                            font=("Cascadia Code", 9), wrap="word", padx=12, pady=10, state="disabled")
         scroll = ttk.Scrollbar(log_wrap, orient="vertical", command=self.log.yview)

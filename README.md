@@ -1,90 +1,85 @@
-# IATRADING v2: agente iterativo con Ollama (qwen2.5:3b)
+# IATRADING
 
-Un modelo local elige en cada iteración una acción (descargar datos, estadísticas, backtest...) y el sistema la ejecuta con herramientas probadas. El modelo **no escribe código**. Todo es backtesting y paper trading: no opera dinero real.
+**Agente local de investigación cuantitativa y backtesting walk-forward.** Ollama propone una acción y parámetros; Python ejecuta cálculos deterministas y conserva los resultados reproducibles. El proyecto no envía órdenes ni debe conectarse a una cuenta con dinero real.
 
-Carpeta del proyecto: `C:\Users\HYPESTDAW\Desktop\IATRADING`
+## Proyecto
 
-## Archivos
+- **Creador:** Dario Alejandro Vasquez Vega
+- **Contacto:** hypestwave@gmail.com
+- **Repositorio:** [hypestwave/iatrading-llm-iterative-backtesting-agent](https://github.com/hypestwave/iatrading-llm-iterative-backtesting-agent)
+- **Estado:** investigación en backtesting y captura prospectiva de noticias; sin estrategia validada para operar.
 
-| Archivo | Función |
-|---|---|
-| `agente_iatrading.py` | Bucle: llama a Ollama, ejecuta la acción elegida, guarda informe y memoria |
-| `iatrading_ui.py` | Interfaz de escritorio: inicio/parada, estado del servicio y modelo, fuentes y registro en vivo |
-| `iniciar_ui.bat` | Abre la interfaz de escritorio con el entorno Python recomendado |
-| `herramientas.py` | Acciones: descargar, estadísticas, backtests (cruce de medias, RSI, estacionalidad), noticias, FRED |
-| `prompt_sistema.md` | Instrucciones del modelo |
-| `iniciar_iatrading.bat` | Lanzador con reinicio automático (usa `C:\iatrading_venv` si existe) |
-| `config\.env` | Claves de APIs (no se incluye aquí; ver más abajo) |
+El objetivo es encontrar evidencia basada en datos y reportar también resultados negativos. Ningún backtest demuestra que una estrategia vaya a ser rentable en el futuro.
 
-## Instalación (una sola vez)
+## Inicio en Windows
 
-1. Ollama activo con el modelo: `ollama list` debe mostrar `qwen2.5:3b`.
-2. Entorno Python 3.12 (Python 3.14 da fallos con NumPy):
+1. Instala Ollama y descarga el modelo `qwen2.5:3b`.
+2. Usa Python 3.12 y crea el entorno recomendado:
+
    ```powershell
-   winget install Python.Python.3.12
    py -3.12 -m venv C:\iatrading_venv
    C:\iatrading_venv\Scripts\python.exe -m pip install -r requirements.txt
-   C:\iatrading_venv\Scripts\python.exe -c "import numpy, pandas, yfinance; print(numpy.__version__, pandas.__version__)"
    ```
-   El entorno queda fuera del proyecto para no consumir el tope de 2 GB.
-3. Copiar los 4 archivos a `C:\Users\HYPESTDAW\Desktop\IATRADING`.
-4. Crear `C:\Users\HYPESTDAW\Desktop\IATRADING\config\.env` con una línea por clave y los límites de recursos:
-   ```
-   FRED_API_KEY=...
-   ALPHAVANTAGE_KEY=...
-   FINNHUB_KEY=...
-   ALPACA_ENDPOINT=https://paper-api.alpaca.markets/v2
-   ALPACA_KEY=...
-   ALPACA_SECRET=...
-   IATRADING_CPU_FRACTION=0.5
-   IATRADING_GPU_LAYERS=-1
-   ```
-   Sin claves el agente funciona igualmente con `yfinance`.
-   Puedes partir de `config\.env.example`; el archivo real está excluido de Git.
-   `IATRADING_CPU_FRACTION` limita los hilos de Ollama a esa fracción de los procesadores lógicos (en este equipo, 2 de 4). `IATRADING_GPU_LAYERS=-1` solicita a Ollama el máximo de capas GPU que pueda asignar. Esto se aplica a la inferencia de Ollama; no es un límite duro de CPU para todo el proceso de Windows. Confirma el uso real con `ollama ps` (ahora mismo el modelo aparece como `100% CPU`, así que no hay aceleración GPU activa).
 
-## Ejecución
+3. Copia `config\.env.example` a `config\.env` y completa solo las claves que vayas a usar. El archivo real está excluido de Git.
+4. Ejecuta `iniciar_ui.bat` para abrir el centro de operaciones. `iniciar_iatrading.bat` ejecuta el agente en consola.
 
-### Interfaz de escritorio
+## Interfaz y recursos
 
-Abre `iniciar_ui.bat` o ejecuta `python iatrading_ui.py`. La ventana indica si Ollama responde, si el modelo está instalado, qué claves de fuente están configuradas, la última iteración y el uso CPU/GPU que reporta `ollama ps`. La presencia de una clave no confirma que el proveedor externo esté disponible; eso se valida al ejecutar una acción que lo consulte. El botón **Detener** solicita cerrar al terminar la iteración en curso.
+La interfaz muestra conectividad Ollama, modelo instalado, fuentes configuradas, estado del proceso, uso observado por `ollama ps`, disco e informes en vivo. El panel de log es expandible y conserva hasta 5.000 líneas en pantalla.
+
+Los perfiles **PC en uso** (máximo 2 hilos) y **Toda potencia** (procesadores lógicos disponibles) escriben `IATRADING_CPU_THREADS` en `config\.env`. También se puede introducir un límite manual. El agente relee la configuración antes de cada petición; el nuevo valor entra en la siguiente llamada de Ollama. `IATRADING_GPU_LAYERS=-1` pide a Ollama la asignación dinámica máxima disponible. Estos parámetros regulan inferencia, no crean una cuota estricta de Windows para todo el proceso.
+
+Valores iniciales:
+
+```dotenv
+IATRADING_CPU_THREADS=2
+IATRADING_CPU_FRACTION=0.5
+IATRADING_GPU_LAYERS=-1
+```
+
+## Protocolo de investigación
+
+- Descarga precios diarios ajustados con yfinance. La cobertura/universo se puede ampliar con la acción `descargar`.
+- Cada backtest usa un tramo inicial de calentamiento y hasta cinco ventanas cronológicas walk-forward fuera de muestra. Cada ventana se inicia y liquida en efectivo.
+- Las métricas incluyen CAGR compuesto, volatilidad, Sharpe, Sortino, drawdown, Calmar, VaR/CVaR, actividad, benchmark y fechas de cada ventana.
+- Cada cambio de posición paga comisión y slippage. El valor inicial de ambos es 5 puntos básicos; se pueden ajustar en los parámetros del backtest.
+- Los resultados se comparan con comprar y mantener. Se requiere consistencia entre periodos y activos; un Sharpe alto aislado no constituye evidencia sólida.
+- Toda búsqueda repetida puede sobreajustarse a las ventanas observadas. Reserva datos intactos y realiza paper trading prospectivo antes de siquiera considerar una etapa posterior.
+
+### Noticias y estudios de eventos
+
+La acción `noticias` guarda el titular, fuente, hora de publicación y enlace, y calcula retornos close-to-close D+1/D+3/D+5 contra volatilidad previa. Los snapshots se acumulan solo mientras se ejecuta la captura; yfinance no entrega aquí un archivo histórico completo. `resumen_noticias` agrupa observaciones por sentimiento. El sentimiento de TextBlob es un proxy léxico principalmente inglés.
+
+Los movimientos de 2.5 desviaciones típicas se guardan como **casos para revisión**, no como eventos causalmente significativos. La ventana diaria puede incluir otros factores; una correlación entre titular y retorno no demuestra que la noticia movió el precio. Fuente de noticias: [documentación de yfinance `Ticker.news`](https://ranaroussi.github.io/yfinance/reference/api/yfinance.Ticker.html).
+
+## Archivos de ejecución
+
+| Archivo | Contenido |
+|---|---|
+| `datos/precios.csv` | Precios descargados |
+| `datos/experimentos.csv` | Backtests únicos, costos, ventanas OOS y métricas; migración crea respaldo antes de deduplicar el histórico |
+| `datos/noticias.csv` | Snapshots de noticias acumulados |
+| `datos/eventos_noticias.csv` | Retornos posteriores y volatilidad de referencia |
+| `datos/casos_estudio.csv` | Alertas de magnitud para revisión humana |
+| `informes/informe_XXXX.md` | Resultado calculado más interpretación no verificada del modelo |
+| `memoria/estado.json`, `memoria/memoria.md` | Continuidad del agente y notas de investigación |
+
+Los artefactos y datos locales se excluyen de Git. Se conservan los datos existentes; la migración histórica crea un CSV de respaldo y elimina únicamente filas de experimento repetidas.
+
+## Pruebas
+
+Ejecuta las comprobaciones automatizadas con:
 
 ```powershell
-cd C:\Users\HYPESTDAW\Desktop\IATRADING
-.\iniciar_iatrading.bat
+C:\iatrading_venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
-- Al arrancar debe mostrar `Usando: C:\iatrading_venv\Scripts\python.exe`, `Carpeta:` y `Fuentes:`.
-- Cada iteración imprime `Iteración N: <acción> {parámetros}`.
-- Detener: Ctrl+C. Al reiniciar retoma desde `memoria\estado.json` y `memoria\memoria.md`.
-- Para empezar de cero: borrar el contenido de `informes\`, `logs\` y `memoria\`.
 
-## Qué se guarda
+La conexión con fuentes externas y los backtests se validan aparte. Si no hay historial de noticias archivado, ejecútalas para empezar una muestra prospectiva.
 
-- `informes\informe_XXXX.md`: acción, resultado real y la interpretación (no verificada) del modelo. **Esto es lo que debes revisar.** Se conservan los últimos 40.
-- `memoria\memoria.md`: notas del modelo, condensadas cada 5 iteraciones (quedan 3 copias antiguas).
-- `datos\precios.csv`: precios descargados. `datos\experimentos.csv`: registro de todos los backtests.
-- Las escrituras de informes, memoria y estado se hacen mediante archivo temporal y reemplazo atómico. Si el estado o la memoria no se pueden leer, el agente recupera el estado desde el último informe válido y la memoria desde la copia más reciente; las filas corruptas de experimentos se descartan al iniciar.
-- El agente omite automáticamente los backtests con el mismo ticker, regla y parámetros ya registrados. La comisión y el split no convierten la misma regla en un experimento distinto.
-- Tope total de la carpeta: 2 GB; si se supera, el agente se detiene.
+## Seguridad y datos
 
-## Acciones disponibles
-
-`descargar`, `estadisticas`, `backtest_cruce`, `backtest_rsi`, `backtest_estacional`, `noticias`, `fred`, `resumen_experimentos`.
-
-Los backtests dividen 70 % entrenamiento y 30 % prueba fuera de muestra, cobran comisión, operan al día siguiente de la señal y comparan contra comprar y mantener. Con menos de 30 cambios de posición fuera de muestra el veredicto es "no concluyente".
-
-## Qué revisar en cada informe
-
-1. ¿La acción corrió sin `[ERROR ...]`? ¿El modelo repite la misma acción o el mismo error?
-2. ¿Hay informes `FALLO DE FORMATO`? Si son frecuentes, el 3B es insuficiente: probar un Qwen mayor.
-3. ¿Un resultado "bueno" se mantiene en otros activos y con parámetros vecinos? Un solo Sharpe alto entre muchas pruebas suele ser azar.
-
-## Seguridad
-
-- Ninguna clave de broker con dinero real debe conectarse a este agente.
-- `config\.env` no se comparte ni se pega en chats; si se expone, regenerar las claves.
-- Nada de esto es asesoría financiera.
-
-## Versionamiento
-
-El repositorio contiene el código y la documentación. Datos descargados, informes, logs, memoria de ejecución, archivos `.env` y el ZIP local se excluyen mediante `.gitignore`.
+- No configures credenciales de broker con acceso a fondos reales. La presencia de claves de Alpaca solo se muestra como configuración; no existe una acción que mande órdenes.
+- Nunca compartas `config\.env`; si una clave se expone, revócala en el proveedor.
+- yfinance es una biblioteca de terceros. Revisa las condiciones de Yahoo Finance y úsala para investigación personal.
+- No es asesoría financiera ni una promesa de resultados.

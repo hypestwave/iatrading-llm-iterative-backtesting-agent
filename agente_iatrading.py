@@ -52,13 +52,11 @@ FUENTES = {
 }
 
 
-def cargar_env():
-    # config/.env es la ubicación canónica; los nombres antiguos se mantienen
-    # como fallback para instalaciones que aún usan los archivos de la raíz.
-    rutas = (BASE / "config" / ".env", BASE / "env_listo.txt", BASE / "env.txt")
-    ruta = next((c for c in rutas if c.exists()), None)
-    if ruta is None:
-        print("AVISO: no encuentro config/.env ni env_listo.txt/env.txt. Sin claves solo funcionará yfinance.")
+def cargar_env(reportar=True):
+    ruta = BASE / "config" / ".env"
+    if not ruta.exists():
+        if reportar:
+            print("AVISO: no existe config/.env. Sin claves solo funcionará yfinance.")
         return
     for linea in ruta.read_text(encoding="utf-8-sig").splitlines():
         linea = linea.strip()
@@ -68,7 +66,8 @@ def cargar_env():
             v = v.strip().strip('"').strip("'")
             if k:
                 os.environ[k] = v
-    print(f"Configuración cargada desde: {ruta}")
+    if reportar:
+        print(f"Configuración cargada desde: {ruta}")
 
 
 def fuentes_texto() -> str:
@@ -122,12 +121,21 @@ def tam_carpeta() -> int:
 
 
 def llamar(mensajes, formato_json=True) -> str:
+    # Los botones de la UI escriben estos valores en el .env; releerlos permite
+    # aplicar el cambio en la siguiente petición a Ollama sin reiniciar el agente.
+    cargar_env(reportar=False)
+    nucleos = os.cpu_count() or 1
     try:
-        fraccion_cpu = float(os.environ.get("IATRADING_CPU_FRACTION", "0.5"))
+        hilos_cpu = int(os.environ.get("IATRADING_CPU_THREADS", ""))
     except ValueError:
-        fraccion_cpu = 0.5
-    fraccion_cpu = min(1.0, max(0.01, fraccion_cpu))
-    hilos_cpu = max(1, int((os.cpu_count() or 1) * fraccion_cpu))
+        hilos_cpu = 0
+    if hilos_cpu < 1:
+        try:
+            fraccion_cpu = float(os.environ.get("IATRADING_CPU_FRACTION", "0.5"))
+        except ValueError:
+            fraccion_cpu = 0.5
+        hilos_cpu = max(1, int(nucleos * min(1.0, max(0.01, fraccion_cpu))))
+    hilos_cpu = min(nucleos, max(1, hilos_cpu))
     try:
         capas_gpu = int(os.environ.get("IATRADING_GPU_LAYERS", "-1"))
     except ValueError:
@@ -211,6 +219,7 @@ def iteracion(estado):
     memoria = recuperar_memoria()[-MAX_MEMORIA_CHARS:]
     usuario = (f"ITERACIÓN {n}\n\n== ESTADO REAL (verificado por el sistema) ==\n{H.estado_resumen()}\n\n"
                f"== FUENTES ==\n{fuentes_texto()}\n\n== MEMORIA ==\n{memoria}\n\n"
+               f"== ACCIONES RECIENTES (no repitas intentos con los mismos parámetros) ==\n{estado.get('acciones_recientes', [])}\n\n"
                f"== RESULTADO DE LA ACCIÓN ANTERIOR ==\n{estado['ultima_salida']}\n\nResponde solo con el JSON indicado.")
     crudo = llamar([{"role": "system", "content": cargar_prompt()}, {"role": "user", "content": usuario}])
     escritura_atomica(BASE / "logs" / f"iter_{n:04d}_respuesta.json", crudo)
@@ -227,8 +236,15 @@ def iteracion(estado):
         print(f"[{datetime.now():%H:%M:%S}] Iteración {n}: respuesta inválida del modelo")
         return estado
 
-    if accion not in H.ACCIONES:
+    clave_accion = json.dumps([accion, params], sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    repeticiones = int(estado.get("repeticiones_iguales", 0)) + 1 if estado.get("ultima_accion_clave") == clave_accion else 0
+    estado["ultima_accion_clave"] = clave_accion
+    estado["repeticiones_iguales"] = repeticiones
+    if not isinstance(accion, str) or accion not in H.ACCIONES:
         salida = f"[Acción inválida '{accion}'. Opciones: {', '.join(H.ACCIONES)}]"
+    elif repeticiones >= 1:
+        salida = (f"[INTENTO REPETIDO: {accion} {params}. La solicitud anterior tenía los mismos parámetros; "
+                  "elige una acción distinta que aporte evidencia o consulta un resumen.]")
     elif accion.startswith("backtest_") and H.experimento_ya_ejecutado(accion, params):
         salida = (f"[EXPERIMENTO DUPLICADO: {accion} {params}. No se volvió a ejecutar ni registrar. "
                   "Elige otros parámetros o un ticker distinto y consulta el resumen reciente.]" )
@@ -238,6 +254,14 @@ def iteracion(estado):
         except Exception as e:  # el error vuelve al modelo en la siguiente iteración
             salida = f"[ERROR en {accion}: {type(e).__name__}: {e}]"
     salida = redactar(salida)[-MAX_SALIDA_CHARS:]
+    recientes = estado.setdefault("acciones_recientes", [])
+    recientes.append({"accion": accion, "parametros": params, "resultado": salida[:420]})
+    estado["acciones_recientes"] = recientes[-8:]
+    if salida.startswith(("[INTENTO REPETIDO:", "[EXPERIMENTO DUPLICADO:")):
+        estado["repeticiones_bloqueadas"] = int(estado.get("repeticiones_bloqueadas", 0)) + 1
+    else:
+        estado["repeticiones_bloqueadas"] = 0
+    pausar_por_repeticion = estado["repeticiones_bloqueadas"] >= 2
 
     if r.get("memoria_nueva"):
         previa = recuperar_memoria()
@@ -250,27 +274,42 @@ def iteracion(estado):
         f"## Interpretación del modelo (no verificada)\n{redactar(str(r.get('informe', '')))}\n")
 
     estado.update(iteracion=n, ultima_salida=salida)
+    if pausar_por_repeticion:
+        estado["detener_por_bloqueo"] = True
+        print("PAUSA: el modelo repitió intentos bloqueados. Revisa el último informe y reinicia para continuar.", flush=True)
     print(f"[{datetime.now():%H:%M:%S}] Iteración {n}: {accion} {params}")
     if n % CONDENSAR_CADA == 0:
         condensar_memoria()
     podar()
+    print(f"Informe guardado: informes/informe_{n:04d}.md", flush=True)
+    for linea in salida.splitlines():
+        print(f"  {linea}", flush=True)
+    print(f"Lectura del modelo (hipótesis no verificada): {redactar(str(r.get('informe', '')))}", flush=True)
     return estado
 
 
 def main():
     cargar_env()
     estado = leer_estado()
+    # El inicio explícito del usuario reanuda una pausa de seguridad anterior.
+    estado["detener_por_bloqueo"] = False
+    estado["repeticiones_bloqueadas"] = 0
     recuperar_memoria()
     descartadas = H.reparar_experimentos()
     if descartadas:
         print(f"Se descartaron {descartadas} fila(s) corrupta(s) de experimentos.csv.")
     escritura_atomica(ESTADO, json.dumps(estado, ensure_ascii=False, indent=2))
     try:
-        fraccion = float(os.environ.get("IATRADING_CPU_FRACTION", "0.5"))
+        hilos = int(os.environ.get("IATRADING_CPU_THREADS", ""))
     except ValueError:
-        fraccion = 0.5
-    fraccion = min(1.0, max(0.01, fraccion))
-    hilos = max(1, int((os.cpu_count() or 1) * fraccion))
+        hilos = 0
+    if hilos < 1:
+        try:
+            fraccion = float(os.environ.get("IATRADING_CPU_FRACTION", "0.5"))
+        except ValueError:
+            fraccion = 0.5
+        hilos = max(1, int((os.cpu_count() or 1) * min(1.0, max(0.01, fraccion))))
+    hilos = min(os.cpu_count() or 1, max(1, hilos))
     print(f"Carpeta: {BASE}\nModelo: {MODELO}\nEstado: listo; Ollama procesa una iteración a la vez.\n"
           f"Recursos de inferencia: {hilos}/{os.cpu_count() or 1} hilos CPU; GPU en máximo automático.\n"
           f"Fuentes:\n{fuentes_texto()}\nCtrl+C para detener.", flush=True)
@@ -286,6 +325,8 @@ def main():
         try:
             estado = iteracion(estado)
             escritura_atomica(ESTADO, json.dumps(estado, ensure_ascii=False, indent=2))
+            if estado.get("detener_por_bloqueo"):
+                break
         except KeyboardInterrupt:
             print("Detenido por el usuario.")
             break

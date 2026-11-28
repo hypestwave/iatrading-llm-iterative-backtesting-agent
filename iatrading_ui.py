@@ -1,8 +1,13 @@
-"""Interfaz de escritorio para supervisar y controlar el agente IATRADING."""
+"""IATRADING: agente local de investigación cuantitativa y backtesting walk-forward.
+
+Creado por Dario Alejandro Vasquez Vega. Contacto: hypestwave@gmail.com.
+"""
 from __future__ import annotations
 
 import os
+import json
 import queue
+import tempfile
 import subprocess
 import sys
 import threading
@@ -16,8 +21,11 @@ from urllib.request import urlopen
 BASE = Path(__file__).resolve().parent
 AGENTE = BASE / "agente_iatrading.py"
 ENV_FILE = BASE / "config" / ".env"
+STATE_FILE = BASE / "memoria" / "estado.json"
 OLLAMA_TAGS = "http://localhost:11434/api/tags"
 MODELO = "qwen2.5:3b"
+CREADOR = "Dario Alejandro Vasquez Vega"
+EMAIL_CONTACTO = "hypestwave@gmail.com"
 COLORES = {
     "fondo": "#10151d", "panel": "#171f2a", "panel2": "#1c2734",
     "borde": "#2b3949", "texto": "#edf3fa", "suave": "#95a6b8",
@@ -41,12 +49,49 @@ def leer_env() -> dict[str, str]:
     return valores
 
 
+def guardar_hilos_env(threads: int, logical: int, archivo: Path = ENV_FILE):
+    """Persiste el modo de CPU sin alterar credenciales u otras opciones del .env."""
+    if not 1 <= threads <= logical:
+        raise ValueError(f"El número de hilos debe estar entre 1 y {logical}.")
+    lines = archivo.read_text(encoding="utf-8-sig").splitlines() if archivo.exists() else []
+    updates = {"IATRADING_CPU_THREADS": str(threads),
+               "IATRADING_CPU_FRACTION": f"{threads / logical:.6f}",
+               "IATRADING_GPU_LAYERS": "-1"}
+    found = set()
+    output = []
+    for line in lines:
+        stripped = line.strip()
+        key = stripped.split("=", 1)[0] if "=" in stripped and not stripped.startswith("#") else None
+        if key in updates:
+            if key not in found:
+                output.append(f"{key}={updates[key]}")
+                found.add(key)
+        else:
+            output.append(line)
+    for key, value in updates.items():
+        if key not in found:
+            output.append(f"{key}={value}")
+    archivo.parent.mkdir(parents=True, exist_ok=True)
+    temp_name = None
+    try:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", newline="\n", dir=archivo.parent,
+                                         prefix=f"{archivo.name}.", suffix=".tmp", delete=False) as f:
+            temp_name = f.name
+            f.write("\n".join(output).rstrip() + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp_name, archivo)
+    finally:
+        if temp_name and os.path.exists(temp_name):
+            os.unlink(temp_name)
+
+
 class IATradingUI(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("IATRADING · Centro de operaciones")
-        self.geometry("1120x790")
-        self.minsize(900, 660)
+        self.geometry("1190x720")
+        self.minsize(940, 650)
         self.configure(bg=COLORES["fondo"])
         self.process: subprocess.Popen | None = None
         self.events: queue.Queue[tuple[str, str]] = queue.Queue()
@@ -59,6 +104,7 @@ class IATradingUI(tk.Tk):
         self.env = leer_env()
         self._styles()
         self._build()
+        self._load_saved_progress()
         self._refresh_sources()
         self._check_ollama()
         self.after(150, self._drain_events)
@@ -82,70 +128,83 @@ class IATradingUI(tk.Tk):
         s.map("Stop.TButton", background=[("active", "#485768"), ("disabled", "#252f3a")])
 
     def _build(self):
-        outer = ttk.Frame(self, padding=(26, 22, 26, 18))
+        outer = ttk.Frame(self, padding=(22, 12, 22, 9))
         outer.pack(fill="both", expand=True)
         head = ttk.Frame(outer)
-        head.pack(fill="x", pady=(0, 18))
+        head.pack(fill="x", pady=(0, 8))
         title_box = ttk.Frame(head)
         title_box.pack(side="left", fill="x", expand=True)
         ttk.Label(title_box, text="IATRADING", style="Hero.TLabel").pack(anchor="w")
-        ttk.Label(title_box, text="Agente iterativo de backtesting · supervisión local", style="Sub.TLabel").pack(anchor="w", pady=(2, 0))
+        ttk.Label(title_box, text=f"Investigación walk-forward · Creado por {CREADOR} · {EMAIL_CONTACTO}", style="Sub.TLabel").pack(anchor="w", pady=(2, 0))
         self.start_btn = ttk.Button(head, text="▶  Iniciar agente", style="Accent.TButton", command=self.start_agent)
         self.start_btn.pack(side="right", padx=(8, 0), pady=4)
         self.stop_btn = ttk.Button(head, text="■  Detener", style="Stop.TButton", command=self.stop_agent, state="disabled")
         self.stop_btn.pack(side="right", pady=4)
 
         self.banner = tk.Frame(outer, bg=COLORES["panel"], highlightbackground=COLORES["borde"], highlightthickness=1)
-        self.banner.pack(fill="x", pady=(0, 14))
+        self.banner.pack(fill="x", pady=(0, 8))
         self.agent_dot = tk.Label(self.banner, text="●", bg=COLORES["panel"], fg=COLORES["suave"], font=("Segoe UI", 16))
-        self.agent_dot.pack(side="left", padx=(15, 9), pady=12)
+        self.agent_dot.pack(side="left", padx=(12, 8), pady=7)
         self.status_var = tk.StringVar(value="Agente detenido")
-        tk.Label(self.banner, textvariable=self.status_var, bg=COLORES["panel"], fg=COLORES["texto"], font=("Segoe UI Semibold", 11)).pack(side="left", pady=13)
+        tk.Label(self.banner, textvariable=self.status_var, bg=COLORES["panel"], fg=COLORES["texto"], font=("Segoe UI Semibold", 10)).pack(side="left", pady=8)
         self.health_var = tk.StringVar(value="Comprobando conexión con Ollama…")
         tk.Label(self.banner, textvariable=self.health_var, bg=COLORES["panel"], fg=COLORES["suave"], font=("Segoe UI", 9)).pack(side="right", padx=15)
 
         cards = ttk.Frame(outer)
-        cards.pack(fill="x", pady=(0, 14))
+        cards.pack(fill="x", pady=(0, 8))
         self.iter_value = self._metric(cards, "ITERACIÓN", "—", "Último ciclo registrado")
         self.action_value = self._metric(cards, "ACTIVIDAD", "En espera", "Acción reportada por el agente")
         logical = os.cpu_count() or 1
         try:
-            fraction = min(1.0, max(0.01, float(self.env.get("IATRADING_CPU_FRACTION", "0.5"))))
+            threads = int(self.env.get("IATRADING_CPU_THREADS", "0"))
         except ValueError:
-            fraction = 0.5
-        self.resources_value = self._metric(cards, "RECURSOS DE INFERENCIA", f"{max(1, int(logical * fraction))} / {logical} hilos CPU", "GPU: máximo automático disponible")
+            threads = 0
+        if threads < 1:
+            try:
+                fraction = min(1.0, max(0.01, float(self.env.get("IATRADING_CPU_FRACTION", "0.5"))))
+            except ValueError:
+                fraction = 0.5
+            threads = max(1, int(logical * fraction))
+        threads = min(logical, threads)
+        self.resources_value = self._metric(cards, "RECURSOS DE INFERENCIA", f"{threads} / {logical} hilos CPU", "GPU: máximo automático disponible")
         self.iter_value.master.pack(side="left", fill="both", expand=True, padx=(0, 8))
         self.action_value.master.pack(side="left", fill="both", expand=True, padx=4)
         self.resources_value.master.pack(side="left", fill="both", expand=True, padx=(8, 0))
 
+        self._build_resource_controls(outer, logical)
+
         mid = ttk.Frame(outer)
-        mid.pack(fill="x", pady=(0, 14))
+        mid.pack(fill="x", pady=(0, 8))
         source_panel = self._panel(mid, "Fuentes de datos", "Claves configuradas localmente; su presencia no prueba que el proveedor responda.")
         source_panel.pack(side="left", fill="both", expand=True, padx=(0, 7))
-        self.source_rows = ttk.Frame(source_panel, style="Panel.TFrame", padding=(14, 5, 14, 10))
+        self.source_rows = ttk.Frame(source_panel, style="Panel.TFrame", padding=(12, 2, 12, 5))
         self.source_rows.pack(fill="x")
         self.sources: dict[str, tk.Label] = {}
-        for name in ("yfinance", "FRED", "Alpha Vantage", "Finnhub", "Alpaca paper"):
+        for i, name in enumerate(("yfinance", "FRED", "Alpha Vantage", "Finnhub", "Alpaca paper")):
             row = tk.Frame(self.source_rows, bg=COLORES["panel"])
-            row.pack(fill="x", pady=3)
+            row.grid(row=i // 2, column=i % 2, sticky="ew", padx=(0, 6), pady=2)
             tk.Label(row, text=name, bg=COLORES["panel"], fg=COLORES["texto"], font=("Segoe UI", 9)).pack(side="left")
             badge = tk.Label(row, text="●", bg=COLORES["panel"], fg=COLORES["suave"], font=("Segoe UI", 9))
             badge.pack(side="right")
             self.sources[name] = badge
+        self.source_rows.columnconfigure(0, weight=1)
+        self.source_rows.columnconfigure(1, weight=1)
 
         op_panel = self._panel(mid, "Estado operativo", "Lecturas del servicio local y del proceso.")
         op_panel.pack(side="left", fill="both", expand=True, padx=(7, 0))
-        self.ollama_value = self._panel_value(op_panel, "Servicio Ollama", "Comprobando…")
-        self.model_value = self._panel_value(op_panel, "Modelo qwen2.5:3b", "Comprobando disponibilidad…")
-        self.gpu_value = self._panel_value(op_panel, "Aceleración observada", "Consultando ollama ps…")
-        self.disk_value = self._panel_value(op_panel, "Espacio de trabajo", "Límite del agente: 2 GB")
+        op_rows = tk.Frame(op_panel, bg=COLORES["panel"], padx=10, pady=2)
+        op_rows.pack(fill="x")
+        self.ollama_value = self._panel_value(op_rows, "Servicio Ollama", "Comprobando…", 0, 0)
+        self.model_value = self._panel_value(op_rows, "Modelo qwen2.5:3b", "Comprobando disponibilidad…", 0, 1)
+        self.gpu_value = self._panel_value(op_rows, "Aceleración", "Consultando ollama ps…", 1, 0)
+        self.disk_value = self._panel_value(op_rows, "Espacio local", "Límite: 2 GB", 1, 1)
 
         log_panel = self._panel(outer, "Registro de actividad", "Mensajes en vivo: inicio, acciones, resultados y errores.")
         log_panel.pack(fill="both", expand=True)
         log_wrap = tk.Frame(log_panel, bg=COLORES["panel"], padx=14, pady=0)
         log_wrap.pack(fill="both", expand=True, pady=(0, 14))
         self.log = tk.Text(log_wrap, bg="#0d131a", fg="#c7d5e4", insertbackground="white", relief="flat",
-                           font=("Cascadia Code", 9), wrap="word", padx=12, pady=10, state="disabled")
+                           font=("Cascadia Code", 9), wrap="word", padx=12, pady=8, height=14, state="disabled")
         scroll = ttk.Scrollbar(log_wrap, orient="vertical", command=self.log.yview)
         self.log.configure(yscrollcommand=scroll.set)
         self.log.pack(side="left", fill="both", expand=True)
@@ -155,31 +214,90 @@ class IATradingUI(tk.Tk):
         self.log.tag_configure("info", foreground=COLORES["azul"])
 
         foot = ttk.Frame(outer)
-        foot.pack(fill="x", pady=(12, 0))
-        ttk.Label(foot, text="Detener solicita cerrar después de la iteración actual. Las claves se muestran solo como estado, nunca como texto.", style="Sub.TLabel").pack(side="left")
+        foot.pack(fill="x", pady=(7, 0))
+        ttk.Label(foot, text=f"Creado por {CREADOR} · {EMAIL_CONTACTO}  |  Solo backtesting/paper; no envía órdenes reales.", style="Sub.TLabel").pack(side="left")
         ttk.Button(foot, text="Abrir carpeta", style="Stop.TButton", command=self.open_folder).pack(side="right")
 
     def _metric(self, parent, title, value, note):
-        card = tk.Frame(parent, bg=COLORES["panel"], highlightbackground=COLORES["borde"], highlightthickness=1, padx=14, pady=12)
+        card = tk.Frame(parent, bg=COLORES["panel"], highlightbackground=COLORES["borde"], highlightthickness=1, padx=12, pady=7)
         tk.Label(card, text=title, bg=COLORES["panel"], fg=COLORES["suave"], font=("Segoe UI Semibold", 8)).pack(anchor="w")
-        value_label = tk.Label(card, text=value, bg=COLORES["panel"], fg=COLORES["texto"], font=("Segoe UI Semibold", 16))
-        value_label.pack(anchor="w", pady=(7, 2))
+        value_label = tk.Label(card, text=value, bg=COLORES["panel"], fg=COLORES["texto"], font=("Segoe UI Semibold", 14))
+        value_label.pack(anchor="w", pady=(4, 1))
         tk.Label(card, text=note, bg=COLORES["panel"], fg=COLORES["suave"], font=("Segoe UI", 8)).pack(anchor="w")
         return value_label
 
     def _panel(self, parent, title, note):
         panel = tk.Frame(parent, bg=COLORES["panel"], highlightbackground=COLORES["borde"], highlightthickness=1)
-        tk.Label(panel, text=title, bg=COLORES["panel"], fg=COLORES["texto"], font=("Segoe UI Semibold", 11)).pack(anchor="w", padx=14, pady=(12, 2))
-        tk.Label(panel, text=note, bg=COLORES["panel"], fg=COLORES["suave"], font=("Segoe UI", 8), wraplength=455, justify="left").pack(anchor="w", padx=14, pady=(0, 6))
+        tk.Label(panel, text=title, bg=COLORES["panel"], fg=COLORES["texto"], font=("Segoe UI Semibold", 10)).pack(anchor="w", padx=12, pady=(7, 1))
+        tk.Label(panel, text=note, bg=COLORES["panel"], fg=COLORES["suave"], font=("Segoe UI", 8), wraplength=900, justify="left").pack(anchor="w", padx=12, pady=(0, 3))
         return panel
 
-    def _panel_value(self, parent, name, value):
-        row = tk.Frame(parent, bg=COLORES["panel"], padx=14, pady=5)
-        row.pack(fill="x")
-        tk.Label(row, text=name, bg=COLORES["panel"], fg=COLORES["suave"], font=("Segoe UI", 9)).pack(side="left")
-        label = tk.Label(row, text=value, bg=COLORES["panel"], fg=COLORES["texto"], font=("Segoe UI Semibold", 9))
+    def _panel_value(self, parent, name, value, row_index, column_index):
+        cell = tk.Frame(parent, bg=COLORES["panel"], padx=4, pady=4)
+        cell.grid(row=row_index, column=column_index, sticky="ew")
+        tk.Label(cell, text=name, bg=COLORES["panel"], fg=COLORES["suave"], font=("Segoe UI", 8)).pack(side="left")
+        label = tk.Label(cell, text=value, bg=COLORES["panel"], fg=COLORES["texto"], font=("Segoe UI Semibold", 8))
         label.pack(side="right")
+        parent.columnconfigure(column_index, weight=1)
         return label
+
+    def _build_resource_controls(self, parent, logical):
+        panel = self._panel(parent, "Modo de trabajo y recursos",
+                            "El cambio se guarda en config/.env y se aplica a la siguiente petición de Ollama. No limita otras apps del PC.")
+        panel.pack(fill="x", pady=(0, 14))
+        row = tk.Frame(panel, bg=COLORES["panel"], padx=14, pady=8)
+        row.pack(fill="x")
+        pc_threads = min(2, logical)
+        self.mode_buttons = {}
+        pc_button = ttk.Button(row, text=f"PC en uso · {pc_threads} hilos", style="Stop.TButton",
+                                command=lambda: self._apply_threads(pc_threads))
+        pc_button.pack(side="left", padx=(0, 7))
+        self.mode_buttons[pc_threads] = pc_button
+        full_button = ttk.Button(row, text=f"Toda potencia · {logical} hilos", style="Stop.TButton",
+                                  command=lambda: self._apply_threads(logical))
+        full_button.pack(side="left", padx=(0, 7))
+        self.mode_buttons[logical] = full_button
+        try:
+            current = int(self.env.get("IATRADING_CPU_THREADS", str(pc_threads)))
+        except ValueError:
+            current = pc_threads
+        for value, button in self.mode_buttons.items():
+            button.configure(style="Accent.TButton" if value == current else "Stop.TButton")
+        tk.Label(row, text="Hilos manuales", bg=COLORES["panel"], fg=COLORES["suave"],
+                 font=("Segoe UI", 9)).pack(side="left", padx=(16, 6))
+        self.thread_entry_var = tk.StringVar(value=self.env.get("IATRADING_CPU_THREADS", str(pc_threads)))
+        self.thread_entry = ttk.Entry(row, textvariable=self.thread_entry_var, width=6, justify="center")
+        self.thread_entry.pack(side="left", ipady=4)
+        ttk.Button(row, text="Aplicar", style="Accent.TButton", command=self._apply_manual_threads).pack(side="left", padx=8)
+        self.resource_note = tk.Label(row, text=f"Rango: 1–{logical}; GPU en máximo automático (-1).",
+                                      bg=COLORES["panel"], fg=COLORES["suave"], font=("Segoe UI", 8))
+        self.resource_note.pack(side="left", padx=8)
+
+    def _apply_manual_threads(self):
+        value = self.thread_entry_var.get().strip()
+        if not value.isdigit():
+            messagebox.showerror("Hilos no válidos", "Escribe un número entero de hilos.")
+            return
+        self._apply_threads(int(value))
+
+    def _apply_threads(self, threads: int):
+        logical = os.cpu_count() or 1
+        if not 1 <= threads <= logical:
+            messagebox.showerror("Fuera de rango", f"Este equipo informa {logical} procesadores lógicos. Elige entre 1 y {logical} hilos.")
+            return
+        try:
+            guardar_hilos_env(threads, logical)
+            self.env = leer_env()
+            self._refresh_sources()
+            self.thread_entry_var.set(str(threads))
+            mode = "PC en uso" if threads == min(2, logical) else "Toda potencia" if threads == logical else "Manual"
+            self.resources_value.configure(text=f"{threads} / {logical} hilos · {mode}")
+            for value, button in self.mode_buttons.items():
+                button.configure(style="Accent.TButton" if value == threads else "Stop.TButton")
+            self.resource_note.configure(text="Guardado; se aplicará en la próxima llamada al modelo.", fg=COLORES["verde"])
+            self._append_log(f"Recursos de Ollama configurados: {threads}/{logical} hilos CPU; GPU en máximo automático.")
+        except OSError as exc:
+            messagebox.showerror("No se pudo guardar", f"No pude actualizar config/.env: {exc}")
 
     def _refresh_sources(self):
         keys = {"FRED": "FRED_API_KEY", "Alpha Vantage": "ALPHAVANTAGE_KEY",
@@ -198,8 +316,8 @@ class IATradingUI(tk.Tk):
         self.log.insert("end", line + "\n", tag)
         self.log.see("end")
         # Evita que la vista acumule un registro de tamaño ilimitado.
-        if float(self.log.index("end-1c").split(".")[0]) > 1500:
-            self.log.delete("1.0", "300.0")
+        if float(self.log.index("end-1c").split(".")[0]) > 5000:
+            self.log.delete("1.0", "1001.0")
         self.log.configure(state="disabled")
         if "Iteración " in line:
             import re
@@ -213,6 +331,18 @@ class IATradingUI(tk.Tk):
             self._set_agent_state("Detenido")
         if "Se superó el límite" in line:
             self._set_agent_state("Detenido · límite de espacio")
+        if "PAUSA:" in line:
+            self._set_agent_state("Pausado · solicitudes repetidas")
+
+    def _load_saved_progress(self):
+        try:
+            state = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            number = state.get("iteracion")
+            if isinstance(number, int):
+                self.iteration = number
+                self.iter_value.configure(text=f"{number:04d}")
+        except (OSError, ValueError, AttributeError):
+            pass
 
     def _set_agent_state(self, state: str):
         self.agent_state = state
@@ -286,7 +416,7 @@ class IATradingUI(tk.Tk):
                     self._set_agent_state("Detenido")
             elif kind == "exit":
                 self.process = None
-                if self.agent_state != "Detenido" and not self.agent_state.startswith("Detenido ·"):
+                if self.agent_state != "Detenido" and not self.agent_state.startswith(("Detenido ·", "Pausado ·")):
                     self._set_agent_state("Detenido" if value == "0" else f"Detenido · salida {value}")
                 self._append_log(f"Proceso finalizado (código {value}).")
             elif kind in ("health", "usage"):
@@ -313,7 +443,7 @@ class IATradingUI(tk.Tk):
             result = subprocess.run(["ollama", "ps"], capture_output=True, text=True, timeout=4,
                                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             lines = [line.strip() for line in result.stdout.splitlines() if MODELO in line]
-            self.events.put(("usage", lines[0] if lines else "Modelo no cargado ahora; se activará al iniciar inferencia."))
+            self.events.put(("usage", lines[0] if lines else "Sin inferencia en curso"))
         except (OSError, subprocess.SubprocessError):
             self.events.put(("usage", "No se pudo consultar ollama ps."))
 
@@ -346,8 +476,8 @@ class IATradingUI(tk.Tk):
                 self.model_value.configure(text="No verificable", fg=COLORES["suave"])
         elif kind == "usage":
             text = value
-            if len(text) > 43:
-                text = text[:40] + "…"
+            if len(text) > 30:
+                text = text[:27] + "…"
             self.gpu_value.configure(text=text, fg=COLORES["acento"] if "GPU" in value else COLORES["suave"])
 
     def open_folder(self):

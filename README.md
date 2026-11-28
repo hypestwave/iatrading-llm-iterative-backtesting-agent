@@ -9,6 +9,8 @@ Carpeta del proyecto: `C:\Users\HYPESTDAW\Desktop\IATRADING`
 | Archivo | Función |
 |---|---|
 | `agente_iatrading.py` | Bucle: llama a Ollama, ejecuta la acción elegida, guarda informe y memoria |
+| `iatrading_ui.py` | Interfaz de escritorio: inicio/parada, estado del servicio y modelo, fuentes y registro en vivo |
+| `iniciar_ui.bat` | Abre la interfaz de escritorio con el entorno Python recomendado |
 | `herramientas.py` | Acciones: descargar, estadísticas, backtests (cruce de medias, RSI, estacionalidad), noticias, FRED |
 | `prompt_sistema.md` | Instrucciones del modelo |
 | `iniciar_iatrading.bat` | Lanzador con reinicio automático (usa `C:\iatrading_venv` si existe) |
@@ -26,7 +28,7 @@ Carpeta del proyecto: `C:\Users\HYPESTDAW\Desktop\IATRADING`
    ```
    El entorno queda fuera del proyecto para no consumir el tope de 2 GB.
 3. Copiar los 4 archivos a `C:\Users\HYPESTDAW\Desktop\IATRADING`.
-4. Crear `C:\Users\HYPESTDAW\Desktop\IATRADING\config\.env` con una línea por clave:
+4. Crear `C:\Users\HYPESTDAW\Desktop\IATRADING\config\.env` con una línea por clave y los límites de recursos:
    ```
    FRED_API_KEY=...
    ALPHAVANTAGE_KEY=...
@@ -34,11 +36,18 @@ Carpeta del proyecto: `C:\Users\HYPESTDAW\Desktop\IATRADING`
    ALPACA_ENDPOINT=https://paper-api.alpaca.markets/v2
    ALPACA_KEY=...
    ALPACA_SECRET=...
+   IATRADING_CPU_FRACTION=0.5
+   IATRADING_GPU_LAYERS=-1
    ```
    Sin claves el agente funciona igualmente con `yfinance`.
    Puedes partir de `config\.env.example`; el archivo real está excluido de Git.
+   `IATRADING_CPU_FRACTION` limita los hilos de Ollama a esa fracción de los procesadores lógicos (en este equipo, 2 de 4). `IATRADING_GPU_LAYERS=-1` solicita a Ollama el máximo de capas GPU que pueda asignar. Esto se aplica a la inferencia de Ollama; no es un límite duro de CPU para todo el proceso de Windows. Confirma el uso real con `ollama ps` (ahora mismo el modelo aparece como `100% CPU`, así que no hay aceleración GPU activa).
 
 ## Ejecución
+
+### Interfaz de escritorio
+
+Abre `iniciar_ui.bat` o ejecuta `python iatrading_ui.py`. La ventana indica si Ollama responde, si el modelo está instalado, qué claves de fuente están configuradas, la última iteración y el uso CPU/GPU que reporta `ollama ps`. La presencia de una clave no confirma que el proveedor externo esté disponible; eso se valida al ejecutar una acción que lo consulte. El botón **Detener** solicita cerrar al terminar la iteración en curso.
 
 ```powershell
 cd C:\Users\HYPESTDAW\Desktop\IATRADING

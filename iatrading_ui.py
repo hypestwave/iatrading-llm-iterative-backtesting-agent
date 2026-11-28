@@ -1,0 +1,370 @@
+"""Interfaz de escritorio para supervisar y controlar el agente IATRADING."""
+from __future__ import annotations
+
+import os
+import queue
+import subprocess
+import sys
+import threading
+import tkinter as tk
+from pathlib import Path
+from tkinter import messagebox, ttk
+from urllib.error import URLError
+from urllib.request import urlopen
+
+
+BASE = Path(__file__).resolve().parent
+AGENTE = BASE / "agente_iatrading.py"
+ENV_FILE = BASE / "config" / ".env"
+OLLAMA_TAGS = "http://localhost:11434/api/tags"
+MODELO = "qwen2.5:3b"
+COLORES = {
+    "fondo": "#10151d", "panel": "#171f2a", "panel2": "#1c2734",
+    "borde": "#2b3949", "texto": "#edf3fa", "suave": "#95a6b8",
+    "acento": "#59c7b5", "azul": "#78a9ff", "verde": "#59d69b",
+    "ambar": "#f0bd66", "rojo": "#ff7777",
+}
+
+
+def leer_env() -> dict[str, str]:
+    valores: dict[str, str] = {}
+    if not ENV_FILE.exists():
+        return valores
+    try:
+        for line in ENV_FILE.read_text(encoding="utf-8-sig").splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                key, value = line.split("=", 1)
+                valores[key.strip()] = value.strip().strip("\"'")
+    except OSError:
+        pass
+    return valores
+
+
+class IATradingUI(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("IATRADING · Centro de operaciones")
+        self.geometry("1120x790")
+        self.minsize(900, 660)
+        self.configure(bg=COLORES["fondo"])
+        self.process: subprocess.Popen | None = None
+        self.events: queue.Queue[tuple[str, str]] = queue.Queue()
+        self.ollama_ok = False
+        self.model_found = False
+        self.iteration = 0
+        self.last_action = "Esperando el primer ciclo"
+        self.agent_state = "Detenido"
+        self.stop_requested = False
+        self.env = leer_env()
+        self._styles()
+        self._build()
+        self._refresh_sources()
+        self._check_ollama()
+        self.after(150, self._drain_events)
+        self.after(8000, self._periodic_health)
+        self.protocol("WM_DELETE_WINDOW", self._close)
+
+    def _styles(self):
+        s = ttk.Style(self)
+        s.theme_use("clam")
+        s.configure("TFrame", background=COLORES["fondo"])
+        s.configure("Panel.TFrame", background=COLORES["panel"])
+        s.configure("TLabel", background=COLORES["fondo"], foreground=COLORES["texto"], font=("Segoe UI", 10))
+        s.configure("Muted.TLabel", background=COLORES["panel"], foreground=COLORES["suave"], font=("Segoe UI", 9))
+        s.configure("PanelTitle.TLabel", background=COLORES["panel"], foreground=COLORES["texto"], font=("Segoe UI Semibold", 11))
+        s.configure("Value.TLabel", background=COLORES["panel"], foreground=COLORES["texto"], font=("Segoe UI Semibold", 17))
+        s.configure("Hero.TLabel", background=COLORES["fondo"], foreground=COLORES["texto"], font=("Segoe UI Semibold", 24))
+        s.configure("Sub.TLabel", background=COLORES["fondo"], foreground=COLORES["suave"], font=("Segoe UI", 10))
+        s.configure("Accent.TButton", background=COLORES["acento"], foreground="#0b1718", padding=(17, 9), font=("Segoe UI Semibold", 10), borderwidth=0)
+        s.map("Accent.TButton", background=[("active", "#76dfcd"), ("disabled", "#35434b")])
+        s.configure("Stop.TButton", background="#35404d", foreground=COLORES["texto"], padding=(15, 9), font=("Segoe UI Semibold", 10), borderwidth=0)
+        s.map("Stop.TButton", background=[("active", "#485768"), ("disabled", "#252f3a")])
+
+    def _build(self):
+        outer = ttk.Frame(self, padding=(26, 22, 26, 18))
+        outer.pack(fill="both", expand=True)
+        head = ttk.Frame(outer)
+        head.pack(fill="x", pady=(0, 18))
+        title_box = ttk.Frame(head)
+        title_box.pack(side="left", fill="x", expand=True)
+        ttk.Label(title_box, text="IATRADING", style="Hero.TLabel").pack(anchor="w")
+        ttk.Label(title_box, text="Agente iterativo de backtesting · supervisión local", style="Sub.TLabel").pack(anchor="w", pady=(2, 0))
+        self.start_btn = ttk.Button(head, text="▶  Iniciar agente", style="Accent.TButton", command=self.start_agent)
+        self.start_btn.pack(side="right", padx=(8, 0), pady=4)
+        self.stop_btn = ttk.Button(head, text="■  Detener", style="Stop.TButton", command=self.stop_agent, state="disabled")
+        self.stop_btn.pack(side="right", pady=4)
+
+        self.banner = tk.Frame(outer, bg=COLORES["panel"], highlightbackground=COLORES["borde"], highlightthickness=1)
+        self.banner.pack(fill="x", pady=(0, 14))
+        self.agent_dot = tk.Label(self.banner, text="●", bg=COLORES["panel"], fg=COLORES["suave"], font=("Segoe UI", 16))
+        self.agent_dot.pack(side="left", padx=(15, 9), pady=12)
+        self.status_var = tk.StringVar(value="Agente detenido")
+        tk.Label(self.banner, textvariable=self.status_var, bg=COLORES["panel"], fg=COLORES["texto"], font=("Segoe UI Semibold", 11)).pack(side="left", pady=13)
+        self.health_var = tk.StringVar(value="Comprobando conexión con Ollama…")
+        tk.Label(self.banner, textvariable=self.health_var, bg=COLORES["panel"], fg=COLORES["suave"], font=("Segoe UI", 9)).pack(side="right", padx=15)
+
+        cards = ttk.Frame(outer)
+        cards.pack(fill="x", pady=(0, 14))
+        self.iter_value = self._metric(cards, "ITERACIÓN", "—", "Último ciclo registrado")
+        self.action_value = self._metric(cards, "ACTIVIDAD", "En espera", "Acción reportada por el agente")
+        logical = os.cpu_count() or 1
+        try:
+            fraction = min(1.0, max(0.01, float(self.env.get("IATRADING_CPU_FRACTION", "0.5"))))
+        except ValueError:
+            fraction = 0.5
+        self.resources_value = self._metric(cards, "RECURSOS DE INFERENCIA", f"{max(1, int(logical * fraction))} / {logical} hilos CPU", "GPU: máximo automático disponible")
+        self.iter_value.master.pack(side="left", fill="both", expand=True, padx=(0, 8))
+        self.action_value.master.pack(side="left", fill="both", expand=True, padx=4)
+        self.resources_value.master.pack(side="left", fill="both", expand=True, padx=(8, 0))
+
+        mid = ttk.Frame(outer)
+        mid.pack(fill="x", pady=(0, 14))
+        source_panel = self._panel(mid, "Fuentes de datos", "Claves configuradas localmente; su presencia no prueba que el proveedor responda.")
+        source_panel.pack(side="left", fill="both", expand=True, padx=(0, 7))
+        self.source_rows = ttk.Frame(source_panel, style="Panel.TFrame", padding=(14, 5, 14, 10))
+        self.source_rows.pack(fill="x")
+        self.sources: dict[str, tk.Label] = {}
+        for name in ("yfinance", "FRED", "Alpha Vantage", "Finnhub", "Alpaca paper"):
+            row = tk.Frame(self.source_rows, bg=COLORES["panel"])
+            row.pack(fill="x", pady=3)
+            tk.Label(row, text=name, bg=COLORES["panel"], fg=COLORES["texto"], font=("Segoe UI", 9)).pack(side="left")
+            badge = tk.Label(row, text="●", bg=COLORES["panel"], fg=COLORES["suave"], font=("Segoe UI", 9))
+            badge.pack(side="right")
+            self.sources[name] = badge
+
+        op_panel = self._panel(mid, "Estado operativo", "Lecturas del servicio local y del proceso.")
+        op_panel.pack(side="left", fill="both", expand=True, padx=(7, 0))
+        self.ollama_value = self._panel_value(op_panel, "Servicio Ollama", "Comprobando…")
+        self.model_value = self._panel_value(op_panel, "Modelo qwen2.5:3b", "Comprobando disponibilidad…")
+        self.gpu_value = self._panel_value(op_panel, "Aceleración observada", "Consultando ollama ps…")
+        self.disk_value = self._panel_value(op_panel, "Espacio de trabajo", "Límite del agente: 2 GB")
+
+        log_panel = self._panel(outer, "Registro de actividad", "Mensajes en vivo: inicio, acciones, resultados y errores.")
+        log_panel.pack(fill="both", expand=True)
+        log_wrap = tk.Frame(log_panel, bg=COLORES["panel"], padx=14, pady=(0, 14))
+        log_wrap.pack(fill="both", expand=True)
+        self.log = tk.Text(log_wrap, bg="#0d131a", fg="#c7d5e4", insertbackground="white", relief="flat",
+                           font=("Cascadia Code", 9), wrap="word", padx=12, pady=10, state="disabled")
+        scroll = ttk.Scrollbar(log_wrap, orient="vertical", command=self.log.yview)
+        self.log.configure(yscrollcommand=scroll.set)
+        self.log.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+        self.log.tag_configure("error", foreground=COLORES["rojo"])
+        self.log.tag_configure("action", foreground=COLORES["acento"])
+        self.log.tag_configure("info", foreground=COLORES["azul"])
+
+        foot = ttk.Frame(outer)
+        foot.pack(fill="x", pady=(12, 0))
+        ttk.Label(foot, text="Detener solicita cerrar después de la iteración actual. Las claves se muestran solo como estado, nunca como texto.", style="Sub.TLabel").pack(side="left")
+        ttk.Button(foot, text="Abrir carpeta", style="Stop.TButton", command=self.open_folder).pack(side="right")
+
+    def _metric(self, parent, title, value, note):
+        card = tk.Frame(parent, bg=COLORES["panel"], highlightbackground=COLORES["borde"], highlightthickness=1, padx=14, pady=12)
+        tk.Label(card, text=title, bg=COLORES["panel"], fg=COLORES["suave"], font=("Segoe UI Semibold", 8)).pack(anchor="w")
+        value_label = tk.Label(card, text=value, bg=COLORES["panel"], fg=COLORES["texto"], font=("Segoe UI Semibold", 16))
+        value_label.pack(anchor="w", pady=(7, 2))
+        tk.Label(card, text=note, bg=COLORES["panel"], fg=COLORES["suave"], font=("Segoe UI", 8)).pack(anchor="w")
+        return value_label
+
+    def _panel(self, parent, title, note):
+        panel = tk.Frame(parent, bg=COLORES["panel"], highlightbackground=COLORES["borde"], highlightthickness=1)
+        tk.Label(panel, text=title, bg=COLORES["panel"], fg=COLORES["texto"], font=("Segoe UI Semibold", 11)).pack(anchor="w", padx=14, pady=(12, 2))
+        tk.Label(panel, text=note, bg=COLORES["panel"], fg=COLORES["suave"], font=("Segoe UI", 8), wraplength=455, justify="left").pack(anchor="w", padx=14, pady=(0, 6))
+        return panel
+
+    def _panel_value(self, parent, name, value):
+        row = tk.Frame(parent, bg=COLORES["panel"], padx=14, pady=5)
+        row.pack(fill="x")
+        tk.Label(row, text=name, bg=COLORES["panel"], fg=COLORES["suave"], font=("Segoe UI", 9)).pack(side="left")
+        label = tk.Label(row, text=value, bg=COLORES["panel"], fg=COLORES["texto"], font=("Segoe UI Semibold", 9))
+        label.pack(side="right")
+        return label
+
+    def _refresh_sources(self):
+        keys = {"FRED": "FRED_API_KEY", "Alpha Vantage": "ALPHAVANTAGE_KEY",
+                "Finnhub": "FINNHUB_KEY", "Alpaca paper": "ALPACA_KEY"}
+        self.sources["yfinance"].configure(text="Incluida", fg=COLORES["verde"])
+        for label, key in keys.items():
+            ready = bool(self.env.get(key))
+            self.sources[label].configure(text="Clave cargada" if ready else "Sin clave", fg=COLORES["verde"] if ready else COLORES["ambar"])
+
+    def _append_log(self, text: str):
+        line = text.rstrip()
+        if not line:
+            return
+        tag = "error" if any(word in line.lower() for word in ("error", "fallo", "inválida")) else "action" if "Iteración " in line else "info" if any(word in line for word in ("Estado:", "Recursos", "Configuración cargada")) else None
+        self.log.configure(state="normal")
+        self.log.insert("end", line + "\n", tag)
+        self.log.see("end")
+        # Evita que la vista acumule un registro de tamaño ilimitado.
+        if float(self.log.index("end-1c").split(".")[0]) > 1500:
+            self.log.delete("1.0", "300.0")
+        self.log.configure(state="disabled")
+        if "Iteración " in line:
+            import re
+            m = re.search(r"Iteración (\d+):\s*([^\s]+)", line)
+            if m:
+                self.iteration = int(m.group(1))
+                self.iter_value.configure(text=f"{self.iteration:04d}")
+                self.last_action = m.group(2)
+                self.action_value.configure(text=self.last_action[:18])
+        if "Detención ordenada" in line or "Detenido por el usuario" in line:
+            self._set_agent_state("Detenido")
+        if "Se superó el límite" in line:
+            self._set_agent_state("Detenido · límite de espacio")
+
+    def _set_agent_state(self, state: str):
+        self.agent_state = state
+        active = state.startswith("En ejecución") or state.startswith("Detención solicitada")
+        self.status_var.set(state)
+        self.agent_dot.configure(fg=COLORES["verde"] if active else COLORES["suave"] if state == "Detenido" else COLORES["ambar"])
+        if self.process is None or self.process.poll() is not None:
+            self.start_btn.configure(state="normal")
+            self.stop_btn.configure(state="disabled")
+        else:
+            self.start_btn.configure(state="disabled")
+            self.stop_btn.configure(state="normal")
+
+    def start_agent(self):
+        if self.process and self.process.poll() is None:
+            return
+        if not AGENTE.exists():
+            self._append_log(f"ERROR: no se encuentra {AGENTE}")
+            return
+        python = Path(r"C:\iatrading_venv\Scripts\python.exe")
+        if not python.exists():
+            python = Path(sys.executable)
+        env = os.environ.copy()
+        env["PYTHONUTF8"] = "1"
+        env["IATRADING_STOP_FILE"] = str(BASE / "logs" / ".detener_desde_ui")
+        stop_path = Path(env["IATRADING_STOP_FILE"])
+        stop_path.unlink(missing_ok=True)
+        try:
+            self.process = subprocess.Popen([str(python), "-u", str(AGENTE)], cwd=BASE, env=env,
+                                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                            text=True, encoding="utf-8", errors="replace", bufsize=1,
+                                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except OSError as exc:
+            self._append_log(f"ERROR al iniciar el agente: {exc}")
+            return
+        self.stop_requested = False
+        self._set_agent_state("En ejecución · preparando ciclo")
+        self._append_log("Interfaz: proceso del agente iniciado; esperando diagnóstico inicial…")
+        threading.Thread(target=self._read_process, args=(self.process,), daemon=True).start()
+
+    def _read_process(self, process: subprocess.Popen):
+        assert process.stdout is not None
+        for line in process.stdout:
+            self.events.put(("line", line))
+        code = process.wait()
+        self.events.put(("exit", str(code)))
+
+    def stop_agent(self):
+        if not self.process or self.process.poll() is not None:
+            self._set_agent_state("Detenido")
+            return
+        Path(self.process_env_stop_path()).touch()
+        self.stop_requested = True
+        self._set_agent_state("Detención solicitada · terminará el ciclo actual")
+        self._append_log("Solicitud de parada enviada. El agente completará la iteración activa y cerrará de forma ordenada.")
+
+    def process_env_stop_path(self) -> str:
+        return str(BASE / "logs" / ".detener_desde_ui")
+
+    def _drain_events(self):
+        while True:
+            try:
+                kind, value = self.events.get_nowait()
+            except queue.Empty:
+                break
+            if kind == "line":
+                self._append_log(value)
+                if "Iteración " in value:
+                    self._set_agent_state("En ejecución · ciclo activo")
+                if "Detención ordenada" in value:
+                    self._set_agent_state("Detenido")
+            elif kind == "exit":
+                self.process = None
+                if self.agent_state != "Detenido" and not self.agent_state.startswith("Detenido ·"):
+                    self._set_agent_state("Detenido" if value == "0" else f"Detenido · salida {value}")
+                self._append_log(f"Proceso finalizado (código {value}).")
+            elif kind in ("health", "usage"):
+                self._handle_extra_event(kind, value)
+        self.after(150, self._drain_events)
+
+    def _check_ollama(self):
+        threading.Thread(target=self._probe_ollama, daemon=True).start()
+        threading.Thread(target=self._probe_usage, daemon=True).start()
+
+    def _probe_ollama(self):
+        try:
+            with urlopen(OLLAMA_TAGS, timeout=3) as response:
+                import json
+                data = json.loads(response.read().decode("utf-8"))
+            names = [model.get("name", "") for model in data.get("models", [])]
+            found = any(name == MODELO or name.startswith(MODELO + ":") for name in names)
+            self.events.put(("health", "connected|" + ("model" if found else "missing")))
+        except (URLError, TimeoutError, OSError, ValueError) as exc:
+            self.events.put(("health", "offline|" + str(exc)))
+
+    def _probe_usage(self):
+        try:
+            result = subprocess.run(["ollama", "ps"], capture_output=True, text=True, timeout=4,
+                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            lines = [line.strip() for line in result.stdout.splitlines() if MODELO in line]
+            self.events.put(("usage", lines[0] if lines else "Modelo no cargado ahora; se activará al iniciar inferencia."))
+        except (OSError, subprocess.SubprocessError):
+            self.events.put(("usage", "No se pudo consultar ollama ps."))
+
+    def _periodic_health(self):
+        self._check_ollama()
+        self._update_disk()
+        if self.winfo_exists():
+            self.after(15000, self._periodic_health)
+
+    def _update_disk(self):
+        try:
+            total = sum(p.stat().st_size for p in BASE.rglob("*") if p.is_file())
+            self.disk_value.configure(text=f"{total / (1024**3):.2f} / 2.00 GB")
+        except OSError:
+            self.disk_value.configure(text="No disponible")
+
+    def _handle_extra_event(self, kind: str, value: str):
+        if kind == "health":
+            if value.startswith("connected|"):
+                self.ollama_ok = True
+                self.model_found = value.endswith("model")
+                self.health_var.set("Ollama conectado · API local")
+                self.ollama_value.configure(text="Conectado", fg=COLORES["verde"])
+                self.model_value.configure(text="Disponible" if self.model_found else "No instalado", fg=COLORES["verde"] if self.model_found else COLORES["ambar"])
+            else:
+                self.ollama_ok = False
+                self.model_found = False
+                self.health_var.set("Ollama no responde en localhost:11434")
+                self.ollama_value.configure(text="Sin conexión", fg=COLORES["rojo"])
+                self.model_value.configure(text="No verificable", fg=COLORES["suave"])
+        elif kind == "usage":
+            text = value
+            if len(text) > 43:
+                text = text[:40] + "…"
+            self.gpu_value.configure(text=text, fg=COLORES["acento"] if "GPU" in value else COLORES["suave"])
+
+    def open_folder(self):
+        try:
+            os.startfile(str(BASE))
+        except (AttributeError, OSError) as exc:
+            self._append_log(f"No se pudo abrir la carpeta: {exc}")
+
+    def _close(self):
+        if self.process and self.process.poll() is None:
+            answer = messagebox.askyesno("Agente activo", "El agente sigue ejecutándose. ¿Solicitar una parada ordenada y cerrar la interfaz?")
+            if not answer:
+                return
+            self.stop_agent()
+        self.destroy()
+
+
+if __name__ == "__main__":
+    app = IATradingUI()
+    app.mainloop()

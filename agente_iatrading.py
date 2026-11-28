@@ -53,15 +53,22 @@ FUENTES = {
 
 
 def cargar_env():
-    ruta = BASE / "config" / ".env"
-    if not ruta.exists():
-        print(f"AVISO: no existe {ruta}. Sin claves solo funcionará yfinance.")
+    # config/.env es la ubicación canónica; los nombres antiguos se mantienen
+    # como fallback para instalaciones que aún usan los archivos de la raíz.
+    rutas = (BASE / "config" / ".env", BASE / "env_listo.txt", BASE / "env.txt")
+    ruta = next((c for c in rutas if c.exists()), None)
+    if ruta is None:
+        print("AVISO: no encuentro config/.env ni env_listo.txt/env.txt. Sin claves solo funcionará yfinance.")
         return
     for linea in ruta.read_text(encoding="utf-8-sig").splitlines():
         linea = linea.strip()
         if linea and not linea.startswith("#") and "=" in linea:
             k, v = linea.split("=", 1)
-            os.environ[k.strip()] = v.strip().strip('"')
+            k = k.strip()
+            v = v.strip().strip('"').strip("'")
+            if k:
+                os.environ[k] = v
+    print(f"Configuración cargada desde: {ruta}")
 
 
 def fuentes_texto() -> str:
@@ -115,8 +122,19 @@ def tam_carpeta() -> int:
 
 
 def llamar(mensajes, formato_json=True) -> str:
+    try:
+        fraccion_cpu = float(os.environ.get("IATRADING_CPU_FRACTION", "0.5"))
+    except ValueError:
+        fraccion_cpu = 0.5
+    fraccion_cpu = min(1.0, max(0.01, fraccion_cpu))
+    hilos_cpu = max(1, int((os.cpu_count() or 1) * fraccion_cpu))
+    try:
+        capas_gpu = int(os.environ.get("IATRADING_GPU_LAYERS", "-1"))
+    except ValueError:
+        capas_gpu = -1
     cuerpo = {"model": MODELO, "messages": mensajes, "stream": False,
-              "options": {"temperature": 0.2, "num_ctx": 8192, "num_predict": 1024},
+              "options": {"temperature": 0.2, "num_ctx": 8192, "num_predict": 1024,
+                          "num_thread": hilos_cpu, "num_gpu": capas_gpu},
               "keep_alive": "30m"}
     if formato_json:
         cuerpo["format"] = "json"
@@ -247,8 +265,21 @@ def main():
     if descartadas:
         print(f"Se descartaron {descartadas} fila(s) corrupta(s) de experimentos.csv.")
     escritura_atomica(ESTADO, json.dumps(estado, ensure_ascii=False, indent=2))
-    print(f"Carpeta: {BASE}\nModelo: {MODELO}\nFuentes:\n{fuentes_texto()}\nCtrl+C para detener.")
+    try:
+        fraccion = float(os.environ.get("IATRADING_CPU_FRACTION", "0.5"))
+    except ValueError:
+        fraccion = 0.5
+    fraccion = min(1.0, max(0.01, fraccion))
+    hilos = max(1, int((os.cpu_count() or 1) * fraccion))
+    print(f"Carpeta: {BASE}\nModelo: {MODELO}\nEstado: listo; Ollama procesa una iteración a la vez.\n"
+          f"Recursos de inferencia: {hilos}/{os.cpu_count() or 1} hilos CPU; GPU en máximo automático.\n"
+          f"Fuentes:\n{fuentes_texto()}\nCtrl+C para detener.", flush=True)
     while True:
+        archivo_parada = os.environ.get("IATRADING_STOP_FILE")
+        if archivo_parada and pathlib.Path(archivo_parada).exists():
+            pathlib.Path(archivo_parada).unlink(missing_ok=True)
+            print("Detención ordenada solicitada; agente detenido entre iteraciones.", flush=True)
+            break
         if tam_carpeta() > LIMITE_BYTES:
             print("Se superó el límite de 2 GB. Deteniendo.")
             break

@@ -1,0 +1,20 @@
+# Secrets and local environment files
+.env
+**/.env
+config/.env
+env.txt
+env_listo.txt
+
+# Generated market data and agent artifacts
+datos/*
+informes/*
+logs/*
+memoria/*
+IATRADING_v2.zip
+
+# Python and temporary files
+__pycache__/
+*.py[cod]
+*.tmp
+.venv/
+venv/

@@ -288,17 +288,53 @@ def iteracion(estado):
     return estado
 
 
+def recuperar_tras_bloqueo(estado):
+    """Al reanudar tras duplicados, genera evidencia fresca antes de volver al modelo."""
+    n = estado["iteracion"] + 1
+    accion = "resumen_experimentos"
+    params = {}
+    try:
+        salida = H.ACCIONES[accion](**params)
+    except Exception as e:
+        salida = f"[ERROR al recuperar el ciclo bloqueado: {type(e).__name__}: {e}]"
+    salida = redactar(salida)[-MAX_SALIDA_CHARS:]
+    estado["acciones_recientes"] = (estado.get("acciones_recientes", []) + [
+        {"accion": accion, "parametros": params, "resultado": salida[:420]}
+    ])[-8:]
+    estado.update(
+        iteracion=n,
+        ultima_salida=salida,
+        ultima_accion_clave=json.dumps([accion, params], sort_keys=True, ensure_ascii=False, separators=(",", ":")),
+        repeticiones_iguales=0,
+        repeticiones_bloqueadas=0,
+        detener_por_bloqueo=False,
+    )
+    objetivo = "Recuperar el ciclo pausado consultando los experimentos registrados antes de proponer otra prueba"
+    escritura_atomica(BASE / "informes" / f"informe_{n:04d}.md",
+        f"# Iteración {n} — Recuperación tras intentos repetidos\n\n"
+        f"**Acción:** `{accion}` **Parámetros:** `{{}}`\n\n"
+        f"## Objetivo\n{objetivo}.\n\n## Resultado real\n```\n{salida}\n```\n\n"
+        "## Nota\nConsulta determinista generada al reanudar; el modelo aún no ha elegido una prueba.\n")
+    escritura_atomica(ESTADO, json.dumps(estado, ensure_ascii=False, indent=2))
+    print(f"Recuperación tras pausa: iteración {n}, resumen reciente consultado; todavía no se ejecutó otro backtest.", flush=True)
+    print(f"Informe guardado: informes/informe_{n:04d}.md", flush=True)
+
+
 def main():
     cargar_env()
     estado = leer_estado()
-    # El inicio explícito del usuario reanuda una pausa de seguridad anterior.
+    reanudar_bloqueo = bool(estado.get("detener_por_bloqueo"))
+    # El reinicio explícito limpia la pausa, pero primero consulta evidencia real.
     estado["detener_por_bloqueo"] = False
-    estado["repeticiones_bloqueadas"] = 0
+    if not reanudar_bloqueo:
+        estado["repeticiones_bloqueadas"] = 0
     recuperar_memoria()
     descartadas = H.reparar_experimentos()
     if descartadas:
         print(f"Se descartaron {descartadas} fila(s) corrupta(s) de experimentos.csv.")
     escritura_atomica(ESTADO, json.dumps(estado, ensure_ascii=False, indent=2))
+    if reanudar_bloqueo:
+        recuperar_tras_bloqueo(estado)
     try:
         hilos = int(os.environ.get("IATRADING_CPU_THREADS", ""))
     except ValueError:

@@ -34,8 +34,8 @@ Los perfiles **PC en uso** (máximo 2 hilos) y **Toda potencia** (procesadores l
 Valores iniciales:
 
 ```dotenv
-IATRADING_CPU_THREADS=4
-IATRADING_CPU_FRACTION=1.0
+IATRADING_CPU_THREADS=2
+IATRADING_CPU_FRACTION=0.5
 IATRADING_GPU_LAYERS=-1
 ```
 

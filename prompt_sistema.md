@@ -18,6 +18,8 @@ El sistema ejecuta una acción por ciclo. Los resultados son cálculos del progr
 }
 ```
 
+Mantén cada campo de texto en una o dos frases breves y devuelve solo las cuatro claves mostradas. No agregues métricas que no aparezcan en el estado o en los resultados de las herramientas.
+
 ## Acciones y parámetros
 
 - `descargar`: `{"tickers":["SPY","QQQ","IWM","DIA","EFA","EEM","TLT","GLD","AAPL","MSFT","XOM","BTC-USD"],"anios":10}`. Agrega o actualiza solo activos que falten o datos que deban renovarse.

@@ -101,6 +101,7 @@ class IATradingUI(tk.Tk):
         self.last_action = "Esperando el primer ciclo"
         self.agent_state = "Detenido"
         self.stop_requested = False
+        self.auto_start_pending = True
         self.env = leer_env()
         self._styles()
         self._build()
@@ -379,6 +380,7 @@ class IATradingUI(tk.Tk):
             self._append_log(f"ERROR al iniciar el agente: {exc}")
             return
         self.stop_requested = False
+        self.auto_start_pending = False
         self._set_agent_state("En ejecución · preparando ciclo")
         self._append_log("Interfaz: proceso del agente iniciado; esperando diagnóstico inicial…")
         threading.Thread(target=self._read_process, args=(self.process,), daemon=True).start()
@@ -468,6 +470,8 @@ class IATradingUI(tk.Tk):
                 self.health_var.set("Ollama conectado · API local")
                 self.ollama_value.configure(text="Conectado", fg=COLORES["verde"])
                 self.model_value.configure(text="Disponible" if self.model_found else "No instalado", fg=COLORES["verde"] if self.model_found else COLORES["ambar"])
+                if self.auto_start_pending and self.model_found:
+                    self.after(300, self.start_agent)
             else:
                 self.ollama_ok = False
                 self.model_found = False

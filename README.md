@@ -22,7 +22,8 @@ El objetivo es encontrar evidencia basada en datos y reportar también resultado
    ```
 
 3. Copia `config\.env.example` a `config\.env` y completa solo las claves que vayas a usar. El archivo real está excluido de Git.
-4. Ejecuta `iniciar_ui.bat` para abrir el centro de operaciones. `iniciar_iatrading.bat` ejecuta el agente en consola.
+4. Ejecuta `iniciar_ui.bat` para abrir el centro de operaciones; la UI inicia el agente automáticamente.
+5. Para instalar el arranque al iniciar sesión en Windows, ejecuta una vez `powershell -ExecutionPolicy Bypass -File .\instalar_inicio_automatico.ps1`. Esto crea un acceso directo solo para el usuario actual en la carpeta Inicio. Para quitarlo, elimina `IATRADING.lnk` de esa carpeta.
 
 ## Interfaz y recursos
 

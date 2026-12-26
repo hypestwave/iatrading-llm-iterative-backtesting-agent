@@ -10,6 +10,7 @@ Detener: Ctrl+C. Retoma desde memoria/estado.json y memoria/memoria.md.
 import json
 import os
 import pathlib
+import ctypes
 import tempfile
 import sys
 import time
@@ -28,6 +29,8 @@ MAX_MEMORIA_CHARS = 3000
 MAX_SALIDA_CHARS = 3000
 CONSERVAR_INFORMES = 40
 CONSERVAR_BACKUPS_MEMORIA = 3
+MAX_ERRORES_SEGUIDOS = 3
+_INSTANCE_MUTEX = None
 
 AQUI = pathlib.Path(__file__).resolve().parent
 home = pathlib.Path.home()
@@ -141,7 +144,7 @@ def llamar(mensajes, formato_json=True) -> str:
     except ValueError:
         capas_gpu = -1
     cuerpo = {"model": MODELO, "messages": mensajes, "stream": False,
-              "options": {"temperature": 0.2, "num_ctx": 8192, "num_predict": 1024,
+              "options": {"temperature": 0.2, "num_ctx": 4096, "num_predict": 256,
                           "num_thread": hilos_cpu, "num_gpu": capas_gpu},
               "keep_alive": "30m"}
     if formato_json:
@@ -219,7 +222,7 @@ def iteracion(estado):
     memoria = recuperar_memoria()[-MAX_MEMORIA_CHARS:]
     usuario = (f"ITERACIÓN {n}\n\n== ESTADO REAL (verificado por el sistema) ==\n{H.estado_resumen()}\n\n"
                f"== FUENTES ==\n{fuentes_texto()}\n\n== MEMORIA ==\n{memoria}\n\n"
-               f"== ACCIONES RECIENTES (no repitas intentos con los mismos parámetros) ==\n{estado.get('acciones_recientes', [])}\n\n"
+               f"== ACCIONES RECIENTES (no repitas intentos con los mismos parámetros) ==\n{estado.get('acciones_recientes', [])[-4:]}\n\n"
                f"== RESULTADO DE LA ACCIÓN ANTERIOR ==\n{estado['ultima_salida']}\n\nResponde solo con el JSON indicado.")
     crudo = llamar([{"role": "system", "content": cargar_prompt()}, {"role": "user", "content": usuario}])
     escritura_atomica(BASE / "logs" / f"iter_{n:04d}_respuesta.json", crudo)
@@ -236,47 +239,62 @@ def iteracion(estado):
         print(f"[{datetime.now():%H:%M:%S}] Iteración {n}: respuesta inválida del modelo")
         return estado
 
-    clave_accion = json.dumps([accion, params], sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-    repeticiones = int(estado.get("repeticiones_iguales", 0)) + 1 if estado.get("ultima_accion_clave") == clave_accion else 0
-    estado["ultima_accion_clave"] = clave_accion
-    estado["repeticiones_iguales"] = repeticiones
+    clave_solicitada = json.dumps([accion, params], sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    repeticiones = int(estado.get("repeticiones_iguales", 0)) + 1 if estado.get("ultima_accion_clave") == clave_solicitada else 0
+    accion_solicitada, params_solicitados = accion, params
+    solicitud_repetida = repeticiones >= 1
+    experimento_duplicado = (
+        isinstance(accion, str) and accion in H.ACCIONES and accion.startswith("backtest_")
+        and H.experimento_ya_ejecutado(accion, params)
+    )
+    sustituida = False
+
     if not isinstance(accion, str) or accion not in H.ACCIONES:
         salida = f"[Acción inválida '{accion}'. Opciones: {', '.join(H.ACCIONES)}]"
-    elif repeticiones >= 1:
-        salida = (f"[INTENTO REPETIDO: {accion} {params}. La solicitud anterior tenía los mismos parámetros; "
-                  "elige una acción distinta que aporte evidencia o consulta un resumen.]")
-    elif accion.startswith("backtest_") and H.experimento_ya_ejecutado(accion, params):
-        salida = (f"[EXPERIMENTO DUPLICADO: {accion} {params}. No se volvió a ejecutar ni registrar. "
-                  "Elige otros parámetros o un ticker distinto y consulta el resumen reciente.]" )
+    elif solicitud_repetida or experimento_duplicado:
+        # Evita gastar un ciclo en un backtest bloqueado y da al planificador
+        # evidencia fresca para elegir una prueba distinta en la siguiente vuelta.
+        motivo = "solicitud repetida" if solicitud_repetida else "experimento ya registrado"
+        accion, params = "resumen_experimentos", {}
+        try:
+            resumen = H.ACCIONES[accion](**params)
+        except Exception as e:
+            resumen = f"[ERROR en {accion}: {type(e).__name__}: {e}]"
+        salida = (f"[RECUPERACIÓN AUTOMÁTICA: se omitió {motivo} "
+                  f"({accion_solicitada} {params_solicitados}); se consultó el histórico.]\n{resumen}")
+        repeticiones = 0
+        sustituida = True
     else:
         try:
             salida = H.ACCIONES[accion](**params)
         except Exception as e:  # el error vuelve al modelo en la siguiente iteración
             salida = f"[ERROR en {accion}: {type(e).__name__}: {e}]"
+    estado["ultima_accion_clave"] = json.dumps([accion, params], sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    estado["repeticiones_iguales"] = repeticiones
     salida = redactar(salida)[-MAX_SALIDA_CHARS:]
     recientes = estado.setdefault("acciones_recientes", [])
     recientes.append({"accion": accion, "parametros": params, "resultado": salida[:420]})
     estado["acciones_recientes"] = recientes[-8:]
-    if salida.startswith(("[INTENTO REPETIDO:", "[EXPERIMENTO DUPLICADO:")):
-        estado["repeticiones_bloqueadas"] = int(estado.get("repeticiones_bloqueadas", 0)) + 1
-    else:
-        estado["repeticiones_bloqueadas"] = 0
-    pausar_por_repeticion = estado["repeticiones_bloqueadas"] >= 2
+    estado["repeticiones_bloqueadas"] = 0
 
-    if r.get("memoria_nueva"):
+    if r.get("memoria_nueva") and not sustituida:
         previa = recuperar_memoria()
         escritura_atomica(MEMORIA, previa + f"\n## Iteración {n} ({datetime.now():%Y-%m-%d %H:%M})\nAcción: {accion} {json.dumps(params)}\n"
                           f"{redactar(str(r['memoria_nueva']))}\n")
+    objetivo = "Recuperación automática: consultar experimentos registrados" if sustituida else r.get("objetivo_iteracion", "")
+    solicitud = (f"\n\n## Solicitud repetida u obsoleta\nEl modelo solicitó `{accion_solicitada}` "
+                 f"con `{json.dumps(params_solicitados, ensure_ascii=False)}`; se sustituyó por una consulta del histórico."
+                 if sustituida else "")
+    lectura = ("El modelo repitió una solicitud. Se consultó el resumen determinista del histórico; "
+               "la interpretación anterior no se aplica a esta recuperación."
+               if sustituida else redactar(str(r.get("informe", ""))))
     escritura_atomica(BASE / "informes" / f"informe_{n:04d}.md",
-        f"# Iteración {n} — {r.get('objetivo_iteracion', '')}\n\n"
-        f"**Acción:** `{accion}` **Parámetros:** `{json.dumps(params, ensure_ascii=False)}`\n\n"
+        f"# Iteración {n} — {objetivo}\n\n"
+        f"**Acción:** `{accion}` **Parámetros:** `{json.dumps(params, ensure_ascii=False)}`{solicitud}\n\n"
         f"## Resultado real\n```\n{salida}\n```\n\n"
-        f"## Interpretación del modelo (no verificada)\n{redactar(str(r.get('informe', '')))}\n")
+        f"## Interpretación del modelo (no verificada)\n{lectura}\n")
 
-    estado.update(iteracion=n, ultima_salida=salida)
-    if pausar_por_repeticion:
-        estado["detener_por_bloqueo"] = True
-        print("PAUSA: el modelo repitió intentos bloqueados. Revisa el último informe y reinicia para continuar.", flush=True)
+    estado.update(iteracion=n, ultima_salida=salida, detener_por_bloqueo=False)
     print(f"[{datetime.now():%H:%M:%S}] Iteración {n}: {accion} {params}")
     if n % CONDENSAR_CADA == 0:
         condensar_memoria()
@@ -284,7 +302,7 @@ def iteracion(estado):
     print(f"Informe guardado: informes/informe_{n:04d}.md", flush=True)
     for linea in salida.splitlines():
         print(f"  {linea}", flush=True)
-    print(f"Lectura del modelo (hipótesis no verificada): {redactar(str(r.get('informe', '')))}", flush=True)
+    print(f"Lectura del modelo (hipótesis no verificada): {lectura}", flush=True)
     return estado
 
 
@@ -321,8 +339,16 @@ def recuperar_tras_bloqueo(estado):
 
 
 def main():
+    global _INSTANCE_MUTEX
+    if os.name == "nt":
+        _INSTANCE_MUTEX = ctypes.windll.kernel32.CreateMutexW(None, True, "Local\\IATRADING_AGENT_SINGLE_INSTANCE")
+        if ctypes.windll.kernel32.GetLastError() == 183:
+            print("Ya hay un agente IATRADING activo; esta instancia se cierra sin iniciar otro ciclo.", flush=True)
+            return
     cargar_env()
     estado = leer_estado()
+    # Un reinicio manual inicia un nuevo bloque de reintentos.
+    estado["fallos_consecutivos"] = 0
     reanudar_bloqueo = bool(estado.get("detener_por_bloqueo"))
     # El reinicio explícito limpia la pausa, pero primero consulta evidencia real.
     estado["detener_por_bloqueo"] = False
@@ -349,6 +375,7 @@ def main():
     print(f"Carpeta: {BASE}\nModelo: {MODELO}\nEstado: listo; Ollama procesa una iteración a la vez.\n"
           f"Recursos de inferencia: {hilos}/{os.cpu_count() or 1} hilos CPU; GPU en máximo automático.\n"
           f"Fuentes:\n{fuentes_texto()}\nCtrl+C para detener.", flush=True)
+    fallos_seguidos = 0
     while True:
         archivo_parada = os.environ.get("IATRADING_STOP_FILE")
         if archivo_parada and pathlib.Path(archivo_parada).exists():
@@ -360,6 +387,8 @@ def main():
             break
         try:
             estado = iteracion(estado)
+            fallos_seguidos = 0
+            estado["fallos_consecutivos"] = 0
             escritura_atomica(ESTADO, json.dumps(estado, ensure_ascii=False, indent=2))
             if estado.get("detener_por_bloqueo"):
                 break
@@ -367,9 +396,15 @@ def main():
             print("Detenido por el usuario.")
             break
         except Exception as e:
-            print(f"Error en la iteración: {e}")
-            estado["ultima_salida"] = f"[Error del orquestador: {e}]"
-            time.sleep(5)
+            fallos_seguidos += 1
+            mensaje = redactar(f"[Error del orquestador: {type(e).__name__}: {e}]")
+            estado.update(ultima_salida=mensaje, fallos_consecutivos=fallos_seguidos)
+            escritura_atomica(ESTADO, json.dumps(estado, ensure_ascii=False, indent=2))
+            print(f"Error en la iteración ({fallos_seguidos}/{MAX_ERRORES_SEGUIDOS}): {mensaje}", flush=True)
+            if fallos_seguidos >= MAX_ERRORES_SEGUIDOS:
+                print("PAUSA: Ollama u otra dependencia falló varias veces. Corrige la causa y vuelve a iniciar.", flush=True)
+                break
+            time.sleep(min(60, 5 * (2 ** (fallos_seguidos - 1))))
         time.sleep(PAUSA_SEG)
 
 

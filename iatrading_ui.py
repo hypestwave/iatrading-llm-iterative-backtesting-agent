@@ -11,6 +11,8 @@ import tempfile
 import subprocess
 import sys
 import threading
+import time
+from collections import deque
 import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox, ttk
@@ -105,6 +107,10 @@ class IATradingUI(tk.Tk):
         self.shutdown_dialog = None
         self.shutdown_after_id = None
         self.shutdown_seconds = 30
+        self.shutdown_command_issued = False
+        self.restart_history = deque()
+        self.offline_checks = 0
+        self.restart_check_after_id = None
         self.env = leer_env()
         self._styles()
         self._build()
@@ -497,6 +503,7 @@ class IATradingUI(tk.Tk):
     def _handle_extra_event(self, kind: str, value: str):
         if kind == "health":
             if value.startswith("connected|"):
+                self.offline_checks = 0
                 self.ollama_ok = True
                 self.model_found = value.endswith("model")
                 self.health_var.set("Ollama conectado · API local")
@@ -510,6 +517,7 @@ class IATradingUI(tk.Tk):
                 self.health_var.set("Ollama no responde en localhost:11434")
                 self.ollama_value.configure(text="Sin conexión", fg=COLORES["rojo"])
                 self.model_value.configure(text="No verificable", fg=COLORES["suave"])
+                self._recover_ollama()
         elif kind == "usage":
             text = value
             if len(text) > 30:
@@ -531,7 +539,7 @@ class IATradingUI(tk.Tk):
         self.destroy()
 
     def schedule_restart(self):
-        """Programa reinicio opcional con cuenta atrás y cancelación global por Esc."""
+        """Muestra aviso de 30s antes de reiniciar; Esc cancela también Windows."""
         if self.shutdown_dialog and self.shutdown_dialog.winfo_exists():
             return
         dialog = tk.Toplevel(self)
@@ -544,6 +552,7 @@ class IATradingUI(tk.Tk):
         dialog.grab_set()
         dialog.protocol("WM_DELETE_WINDOW", self._cancel_shutdown)
         self.shutdown_seconds = 30
+        self.shutdown_command_issued = False
         self.shutdown_label = tk.Label(
             dialog, bg=COLORES["panel"], fg=COLORES["texto"],
             font=("Segoe UI Semibold", 12), justify="center",
@@ -557,17 +566,63 @@ class IATradingUI(tk.Tk):
         if not self.shutdown_dialog or not self.shutdown_dialog.winfo_exists():
             return
         if self.shutdown_seconds <= 0:
-            self._cancel_shutdown()
+            self._issue_restart()
             return
         self.shutdown_label.configure(
             text=f"Reinicio pendiente en {self.shutdown_seconds} segundos\nPulsa Esc para cancelar.")
         self.shutdown_seconds -= 1
         self.shutdown_after_id = self.after(1000, self._shutdown_tick)
 
+    def _issue_restart(self):
+        now = time.monotonic()
+        while self.restart_history and now - self.restart_history[0] >= 600:
+            self.restart_history.popleft()
+        if len(self.restart_history) >= 10:
+            self._append_log("Reinicio cancelado: alcanzado el límite de 10 intentos en 10 minutos.")
+            self._cancel_shutdown()
+            return
+        self.restart_history.append(now)
+        self.shutdown_command_issued = True
+        self._append_log(f"Reinicio de Windows iniciado ({len(self.restart_history)}/10 en 10 min). Esc cancela durante el apagado.")
+        try:
+            subprocess.Popen(["shutdown.exe", "/r", "/t", "30", "/c",
+                              "IATRADING: reinicio por fallo de conectividad. Pulsa Esc en la interfaz para cancelar."],
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            self.shutdown_label.configure(text="Reinicio de Windows en curso\nPulsa Esc para cancelarlo.")
+            self.shutdown_after_id = self.after(1000, self._shutdown_tick)
+        except OSError as exc:
+            self._append_log(f"No se pudo programar el reinicio: {exc}")
+            self._cancel_shutdown()
+
+    def _recover_ollama(self):
+        if self.restart_check_after_id:
+            return
+        self.offline_checks += 1
+        if self.offline_checks < 3:
+            self._append_log(f"Ollama no responde; comprobación {self.offline_checks}/3. Se reintentará en 15 s.")
+            self.restart_check_after_id = self.after(15000, self._retry_ollama)
+            return
+        self.offline_checks = 0
+        self.restart_check_after_id = None
+        self.schedule_restart()
+
+    def _retry_ollama(self):
+        self.restart_check_after_id = None
+        self._check_ollama()
+
     def _cancel_shutdown(self, _event=None):
         if self.shutdown_after_id:
             self.after_cancel(self.shutdown_after_id)
             self.shutdown_after_id = None
+        if self.shutdown_command_issued:
+            try:
+                subprocess.run(["shutdown.exe", "/a"], timeout=5,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                               check=False, capture_output=True)
+                self._append_log("Reinicio de Windows cancelado mediante Esc.")
+            except (OSError, subprocess.SubprocessError) as exc:
+                self._append_log(f"No se pudo cancelar el reinicio: {exc}")
+            self.shutdown_command_issued = False
         if self.shutdown_dialog and self.shutdown_dialog.winfo_exists():
             self.shutdown_dialog.grab_release()
             self.shutdown_dialog.destroy()

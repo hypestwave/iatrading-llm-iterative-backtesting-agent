@@ -172,7 +172,7 @@ class IATradingUI(tk.Tk):
             threads = 0
         if threads < 1:
             try:
-                fraction = min(1.0, max(0.01, float(self.env.get("IATRADING_CPU_FRACTION", "0.5"))))
+                fraction = min(1.0, max(0.01, float(self.env.get("IATRADING_CPU_FRACTION", "1.0"))))
             except ValueError:
                 fraction = 0.5
             threads = max(1, int(logical * fraction))
@@ -297,14 +297,14 @@ class IATradingUI(tk.Tk):
         full_button.pack(side="left", padx=(0, 7))
         self.mode_buttons[logical] = full_button
         try:
-            current = int(self.env.get("IATRADING_CPU_THREADS", str(pc_threads)))
+            current = int(self.env.get("IATRADING_CPU_THREADS", str(min(4, logical))))
         except ValueError:
-            current = pc_threads
+            current = min(4, logical)
         for value, button in self.mode_buttons.items():
             button.configure(style="Accent.TButton" if value == current else "Stop.TButton")
         tk.Label(row, text="Hilos manuales", bg=COLORES["panel"], fg=COLORES["suave"],
                  font=("Segoe UI", 9)).pack(side="left", padx=(16, 6))
-        self.thread_entry_var = tk.StringVar(value=self.env.get("IATRADING_CPU_THREADS", str(pc_threads)))
+        self.thread_entry_var = tk.StringVar(value=self.env.get("IATRADING_CPU_THREADS", str(min(4, logical))))
         self.thread_entry = ttk.Entry(row, textvariable=self.thread_entry_var, width=6, justify="center")
         self.thread_entry.pack(side="left", ipady=4)
         ttk.Button(row, text="Aplicar", style="Accent.TButton", command=self._apply_manual_threads).pack(side="left", padx=8)

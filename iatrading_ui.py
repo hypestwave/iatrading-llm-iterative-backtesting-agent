@@ -102,6 +102,9 @@ class IATradingUI(tk.Tk):
         self.agent_state = "Detenido"
         self.stop_requested = False
         self.auto_start_pending = True
+        self.shutdown_dialog = None
+        self.shutdown_after_id = None
+        self.shutdown_seconds = 30
         self.env = leer_env()
         self._styles()
         self._build()
@@ -111,6 +114,7 @@ class IATradingUI(tk.Tk):
         self.after(150, self._drain_events)
         self.after(8000, self._periodic_health)
         self.protocol("WM_DELETE_WINDOW", self._close)
+        self.bind_all("<Escape>", self._cancel_shutdown)
 
     def _styles(self):
         s = ttk.Style(self)
@@ -525,6 +529,50 @@ class IATradingUI(tk.Tk):
                 return
             self.stop_agent()
         self.destroy()
+
+    def schedule_restart(self):
+        """Programa reinicio opcional con cuenta atrás y cancelación global por Esc."""
+        if self.shutdown_dialog and self.shutdown_dialog.winfo_exists():
+            return
+        dialog = tk.Toplevel(self)
+        self.shutdown_dialog = dialog
+        dialog.title("Reinicio programado")
+        dialog.configure(bg=COLORES["panel"])
+        dialog.geometry("440x190")
+        dialog.resizable(False, False)
+        dialog.transient(self)
+        dialog.grab_set()
+        dialog.protocol("WM_DELETE_WINDOW", self._cancel_shutdown)
+        self.shutdown_seconds = 30
+        self.shutdown_label = tk.Label(
+            dialog, bg=COLORES["panel"], fg=COLORES["texto"],
+            font=("Segoe UI Semibold", 12), justify="center",
+            text="Reinicio pendiente\nPulsa Esc para cancelar.")
+        self.shutdown_label.pack(expand=True, fill="both", padx=20, pady=12)
+        ttk.Button(dialog, text="Cancelar reinicio (Esc)", style="Stop.TButton",
+                   command=self._cancel_shutdown).pack(pady=(0, 16))
+        self._shutdown_tick()
+
+    def _shutdown_tick(self):
+        if not self.shutdown_dialog or not self.shutdown_dialog.winfo_exists():
+            return
+        if self.shutdown_seconds <= 0:
+            self._cancel_shutdown()
+            return
+        self.shutdown_label.configure(
+            text=f"Reinicio pendiente en {self.shutdown_seconds} segundos\nPulsa Esc para cancelar.")
+        self.shutdown_seconds -= 1
+        self.shutdown_after_id = self.after(1000, self._shutdown_tick)
+
+    def _cancel_shutdown(self, _event=None):
+        if self.shutdown_after_id:
+            self.after_cancel(self.shutdown_after_id)
+            self.shutdown_after_id = None
+        if self.shutdown_dialog and self.shutdown_dialog.winfo_exists():
+            self.shutdown_dialog.grab_release()
+            self.shutdown_dialog.destroy()
+        self.shutdown_dialog = None
+        return "break"
 
 
 if __name__ == "__main__":

@@ -184,16 +184,6 @@ class IATradingUI(tk.Tk):
 
         self.resource_panel = self._build_resource_controls(outer, logical)
         self.resource_panel.pack_forget()
-        toggles = ttk.Frame(outer)
-        toggles.pack(fill="x", pady=(0, 7))
-        self.resources_toggle = ttk.Button(toggles, text="＋ Recursos y límites", style="Stop.TButton",
-                                           command=self._toggle_resources)
-        self.resources_toggle.pack(side="left", padx=(0, 7))
-        self.state_toggle = ttk.Button(toggles, text="＋ Estado operativo detallado", style="Stop.TButton",
-                                       command=self._toggle_operational)
-        self.state_toggle.pack(side="left")
-        self.operational_rows = op_rows
-        self.operational_rows.pack_forget()
 
         mid = ttk.Frame(outer)
         mid.pack(fill="x", pady=(0, 8))
@@ -220,6 +210,17 @@ class IATradingUI(tk.Tk):
         self.model_value = self._panel_value(op_rows, "Modelo qwen2.5:3b", "Comprobando disponibilidad…", 0, 1)
         self.gpu_value = self._panel_value(op_rows, "Aceleración", "Consultando ollama ps…", 1, 0)
         self.disk_value = self._panel_value(op_rows, "Espacio local", "Límite: 2 GB", 1, 1)
+        self.operational_rows = op_rows
+        self.operational_rows.pack_forget()
+
+        toggles = ttk.Frame(outer)
+        toggles.pack(fill="x", pady=(0, 7))
+        self.resources_toggle = ttk.Button(toggles, text="＋ Recursos y límites", style="Stop.TButton",
+                                           command=self._toggle_resources)
+        self.resources_toggle.pack(side="left", padx=(0, 7))
+        self.state_toggle = ttk.Button(toggles, text="＋ Estado operativo detallado", style="Stop.TButton",
+                                       command=self._toggle_operational)
+        self.state_toggle.pack(side="left")
 
         log_panel = self._panel(outer, "Registro de actividad", "Mensajes en vivo: inicio, acciones, resultados y errores.")
         self._log_panel = log_panel

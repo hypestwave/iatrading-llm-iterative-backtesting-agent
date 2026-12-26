@@ -90,8 +90,8 @@ class IATradingUI(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("IATRADING · Centro de operaciones")
-        self.geometry("1190x720")
-        self.minsize(940, 650)
+        self.geometry("1450x980")
+        self.minsize(1100, 780)
         self.configure(bg=COLORES["fondo"])
         self.process: subprocess.Popen | None = None
         self.events: queue.Queue[tuple[str, str]] = queue.Queue()
@@ -172,7 +172,18 @@ class IATradingUI(tk.Tk):
         self.action_value.master.pack(side="left", fill="both", expand=True, padx=4)
         self.resources_value.master.pack(side="left", fill="both", expand=True, padx=(8, 0))
 
-        self._build_resource_controls(outer, logical)
+        self.resource_panel = self._build_resource_controls(outer, logical)
+        self.resource_panel.pack_forget()
+        toggles = ttk.Frame(outer)
+        toggles.pack(fill="x", pady=(0, 7))
+        self.resources_toggle = ttk.Button(toggles, text="＋ Recursos y límites", style="Stop.TButton",
+                                           command=self._toggle_resources)
+        self.resources_toggle.pack(side="left", padx=(0, 7))
+        self.state_toggle = ttk.Button(toggles, text="＋ Estado operativo detallado", style="Stop.TButton",
+                                       command=self._toggle_operational)
+        self.state_toggle.pack(side="left")
+        self.operational_rows = op_rows
+        self.operational_rows.pack_forget()
 
         mid = ttk.Frame(outer)
         mid.pack(fill="x", pady=(0, 8))
@@ -201,11 +212,12 @@ class IATradingUI(tk.Tk):
         self.disk_value = self._panel_value(op_rows, "Espacio local", "Límite: 2 GB", 1, 1)
 
         log_panel = self._panel(outer, "Registro de actividad", "Mensajes en vivo: inicio, acciones, resultados y errores.")
+        self._log_panel = log_panel
         log_panel.pack(fill="both", expand=True)
         log_wrap = tk.Frame(log_panel, bg=COLORES["panel"], padx=14, pady=0)
         log_wrap.pack(fill="both", expand=True, pady=(0, 14))
         self.log = tk.Text(log_wrap, bg="#0d131a", fg="#c7d5e4", insertbackground="white", relief="flat",
-                           font=("Cascadia Code", 9), wrap="word", padx=12, pady=8, height=14, state="disabled")
+                           font=("Cascadia Code", 10), wrap="word", padx=12, pady=8, height=28, state="disabled")
         scroll = ttk.Scrollbar(log_wrap, orient="vertical", command=self.log.yview)
         self.log.configure(yscrollcommand=scroll.set)
         self.log.pack(side="left", fill="both", expand=True)
@@ -218,6 +230,22 @@ class IATradingUI(tk.Tk):
         foot.pack(fill="x", pady=(7, 0))
         ttk.Label(foot, text=f"Creado por {CREADOR} · {EMAIL_CONTACTO}  |  Solo backtesting/paper; no envía órdenes reales.", style="Sub.TLabel").pack(side="left")
         ttk.Button(foot, text="Abrir carpeta", style="Stop.TButton", command=self.open_folder).pack(side="right")
+
+    def _toggle_resources(self):
+        if self.resource_panel.winfo_manager():
+            self.resource_panel.pack_forget()
+            self.resources_toggle.configure(text="＋ Recursos y límites")
+        else:
+            self.resource_panel.pack(fill="x", pady=(0, 14), before=self._log_panel)
+            self.resources_toggle.configure(text="− Recursos y límites")
+
+    def _toggle_operational(self):
+        if self.operational_rows.winfo_manager():
+            self.operational_rows.pack_forget()
+            self.state_toggle.configure(text="＋ Estado operativo detallado")
+        else:
+            self.operational_rows.pack(fill="x")
+            self.state_toggle.configure(text="− Estado operativo detallado")
 
     def _metric(self, parent, title, value, note):
         card = tk.Frame(parent, bg=COLORES["panel"], highlightbackground=COLORES["borde"], highlightthickness=1, padx=12, pady=7)
@@ -245,7 +273,6 @@ class IATradingUI(tk.Tk):
     def _build_resource_controls(self, parent, logical):
         panel = self._panel(parent, "Modo de trabajo y recursos",
                             "El cambio se guarda en config/.env y se aplica a la siguiente petición de Ollama. No limita otras apps del PC.")
-        panel.pack(fill="x", pady=(0, 14))
         row = tk.Frame(panel, bg=COLORES["panel"], padx=14, pady=8)
         row.pack(fill="x")
         pc_threads = min(2, logical)
@@ -273,6 +300,7 @@ class IATradingUI(tk.Tk):
         self.resource_note = tk.Label(row, text=f"Rango: 1–{logical}; GPU en máximo automático (-1).",
                                       bg=COLORES["panel"], fg=COLORES["suave"], font=("Segoe UI", 8))
         self.resource_note.pack(side="left", padx=8)
+        return panel
 
     def _apply_manual_threads(self):
         value = self.thread_entry_var.get().strip()

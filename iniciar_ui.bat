@@ -6,14 +6,18 @@ cd /d "%~dp0"
 echo.
 echo ============================================================
 echo  IATRADING - Inicio y diagnostico de conectividad
-echo  1. Prueba Internet y reconecta el perfil Wi-Fi guardado.
+echo  1. Espera Internet y reconecta perfiles Wi-Fi guardados.
 echo  2. Arranca Ollama y espera la API local.
 echo  3. Abre el centro de operaciones.
-echo  CPU por defecto: 4 hilos o el maximo disponible.
+echo  CPU por defecto: 2 hilos.
 echo ============================================================
 echo.
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0recuperar_wifi.ps1"
-if errorlevel 1 echo AVISO: no se confirmo Internet; se intentara iniciar Ollama igualmente.
+if errorlevel 1 (
+  echo ERROR: Internet no confirmada. IATRADING no se iniciara.
+  pause
+  exit /b 1
+)
 
 set OLLAMA_EXE=%LOCALAPPDATA%\Programs\Ollama\ollama.exe
 if not exist "%OLLAMA_EXE%" set OLLAMA_EXE=ollama.exe

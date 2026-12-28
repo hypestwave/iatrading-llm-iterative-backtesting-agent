@@ -12,7 +12,11 @@ import subprocess
 import sys
 import threading
 import time
+import csv
+import re
+from collections import Counter
 from collections import deque
+from datetime import datetime, timedelta
 import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox, ttk
@@ -201,6 +205,7 @@ class IATradingUI(tk.Tk):
             self.sources[name] = badge
         self.source_rows.columnconfigure(0, weight=1)
         self.source_rows.columnconfigure(1, weight=1)
+        self.source_rows.pack_forget()
 
         op_panel = self._panel(mid, "Estado operativo", "Lecturas del servicio local y del proceso.")
         op_panel.pack(side="left", fill="both", expand=True, padx=(7, 0))
@@ -221,6 +226,28 @@ class IATradingUI(tk.Tk):
         self.state_toggle = ttk.Button(toggles, text="＋ Estado operativo detallado", style="Stop.TButton",
                                        command=self._toggle_operational)
         self.state_toggle.pack(side="left")
+        self.sources_toggle = ttk.Button(toggles, text="＋ Fuentes", style="Stop.TButton",
+                                         command=self._toggle_sources)
+        self.sources_toggle.pack(side="left", padx=(7, 0))
+
+        analytics = tk.Frame(outer, bg=COLORES["panel"], highlightbackground=COLORES["borde"], highlightthickness=1)
+        analytics.pack(fill="x", pady=(0, 8))
+        analytics_head = tk.Frame(analytics, bg=COLORES["panel"])
+        analytics_head.pack(fill="x", padx=12, pady=(7, 3))
+        tk.Label(analytics_head, text="Actividad y datos procesados", bg=COLORES["panel"], fg=COLORES["texto"],
+                 font=("Segoe UI Semibold", 11)).pack(side="left")
+        self.chart_period = tk.StringVar(value="Día")
+        period_box = ttk.Combobox(analytics_head, textvariable=self.chart_period, values=("Día", "Hora", "Mes"),
+                                  width=8, state="readonly")
+        period_box.pack(side="right")
+        period_box.bind("<<ComboboxSelected>>", lambda _event: self._refresh_activity_chart())
+        self.activity_summary = tk.Label(analytics, text="Cargando resumen…", bg=COLORES["panel"],
+                                         fg=COLORES["suave"], font=("Segoe UI", 9), justify="left", anchor="w")
+        self.activity_summary.pack(fill="x", padx=14, pady=(0, 3))
+        self.activity_chart = tk.Canvas(analytics, height=150, bg="#0d131a", highlightthickness=0)
+        self.activity_chart.pack(fill="x", padx=12, pady=(0, 10))
+        self.activity_chart.bind("<Configure>", lambda _event: self._draw_activity_chart())
+        self._refresh_activity_chart()
 
         log_panel = self._panel(outer, "Registro de actividad", "Mensajes en vivo: inicio, acciones, resultados y errores.")
         self._log_panel = log_panel
@@ -228,7 +255,7 @@ class IATradingUI(tk.Tk):
         log_wrap = tk.Frame(log_panel, bg=COLORES["panel"], padx=14, pady=0)
         log_wrap.pack(fill="both", expand=True, pady=(0, 14))
         self.log = tk.Text(log_wrap, bg="#0d131a", fg="#c7d5e4", insertbackground="white", relief="flat",
-                           font=("Cascadia Code", 10), wrap="word", padx=12, pady=8, height=28, state="disabled")
+                           font=("Cascadia Code", 10), wrap="word", padx=12, pady=8, height=36, state="disabled")
         scroll = ttk.Scrollbar(log_wrap, orient="vertical", command=self.log.yview)
         self.log.configure(yscrollcommand=scroll.set)
         self.log.pack(side="left", fill="both", expand=True)
@@ -257,6 +284,93 @@ class IATradingUI(tk.Tk):
         else:
             self.operational_rows.pack(fill="x")
             self.state_toggle.configure(text="− Estado operativo detallado")
+
+    def _toggle_sources(self):
+        if self.source_rows.winfo_manager():
+            self.source_rows.pack_forget()
+            self.sources_toggle.configure(text="＋ Fuentes")
+        else:
+            self.source_rows.pack(fill="x")
+            self.sources_toggle.configure(text="− Fuentes")
+
+    def _activity_data(self):
+        reports = sorted(BASE.glob("informes/informe_*.md"), key=lambda p: p.stat().st_mtime)
+        timestamps = [datetime.fromtimestamp(p.stat().st_mtime) for p in reports]
+        prices_path = BASE / "datos" / "precios.csv"
+        sessions = assets = cells = 0
+        if prices_path.exists():
+            try:
+                with prices_path.open("r", encoding="utf-8-sig", newline="") as stream:
+                    reader = csv.reader(stream)
+                    header = next(reader, [])
+                    assets = max(0, len(header) - 1)
+                    for row in reader:
+                        if row:
+                            sessions += 1
+                            cells += sum(1 for value in row[1:] if value.strip())
+            except (OSError, UnicodeError, csv.Error):
+                pass
+        experiment_path = BASE / "datos" / "experimentos.csv"
+        experiments = 0
+        try:
+            with experiment_path.open("r", encoding="utf-8-sig", newline="") as stream:
+                experiments = max(0, sum(1 for _ in csv.DictReader(stream)))
+        except (OSError, UnicodeError, csv.Error):
+            pass
+        return timestamps, sessions, assets, cells, experiments
+
+    def _refresh_activity_chart(self):
+        timestamps, sessions, assets, cells, experiments = self._activity_data()
+        self.activity_summary.configure(
+            text=(f"Informes conservados: {len(timestamps)} ciclos · Precios: {sessions:,} jornadas × {assets} activos "
+                  f"({cells:,} observaciones con dato) · Experimentos guardados: {experiments:,}. "
+                  "Los ciclos reflejan los informes que conserva la poda actual.").replace(",", "."))
+        self._draw_activity_chart(timestamps)
+
+    def _draw_activity_chart(self, timestamps=None):
+        if not hasattr(self, "activity_chart"):
+            return
+        if timestamps is None:
+            timestamps = self._activity_data()[0]
+        canvas = self.activity_chart
+        canvas.delete("all")
+        width = max(500, canvas.winfo_width())
+        height = max(130, canvas.winfo_height())
+        period = self.chart_period.get() if hasattr(self, "chart_period") else "Día"
+        now = datetime.now()
+        if period == "Hora":
+            labels = [f"{h:02d}" for h in range(24)]
+            counts = Counter(t.hour for t in timestamps)
+        elif period == "Mes":
+            labels = [(now.replace(day=1) - timedelta(days=31 * i)).strftime("%Y-%m") for i in range(11, -1, -1)]
+            keys = [now.replace(day=1) - timedelta(days=31 * i) for i in range(11, -1, -1)]
+            labels = [d.strftime("%b %y") for d in keys]
+            counts = Counter((t.year, t.month) for t in timestamps)
+            values = [counts[(d.year, d.month)] for d in keys]
+            return self._draw_bars(labels, values, width, height, step=max(1, len(labels) // 6))
+        else:
+            labels = [(now.date() - timedelta(days=i)).strftime("%d/%m") for i in range(13, -1, -1)]
+            dates = [now.date() - timedelta(days=i) for i in range(13, -1, -1)]
+            counts = Counter(t.date() for t in timestamps)
+            values = [counts[d] for d in dates]
+            return self._draw_bars(labels, values, width, height, step=2)
+        return self._draw_bars(labels, [counts[i] for i in range(24)], width, height, step=3)
+
+    def _draw_bars(self, labels, values, width, height, step):
+        canvas = self.activity_chart
+        left, right, top, bottom = 28, width - 16, 12, height - 28
+        canvas.create_line(left, bottom, right, bottom, fill=COLORES["borde"])
+        max_value = max(values, default=0) or 1
+        slot = max(8, (right - left) / max(1, len(values)))
+        for i, value in enumerate(values):
+            x0 = left + i * slot + 3
+            x1 = left + (i + 1) * slot - 3
+            bar_height = (bottom - top) * value / max_value
+            if value:
+                canvas.create_rectangle(x0, bottom - bar_height, x1, bottom, fill=COLORES["acento"], outline="")
+                canvas.create_text((x0 + x1) / 2, bottom - bar_height - 8, text=str(value), fill=COLORES["texto"], font=("Segoe UI", 8))
+            if i % step == 0:
+                canvas.create_text((x0 + x1) / 2, bottom + 13, text=labels[i], fill=COLORES["suave"], font=("Segoe UI", 8))
 
     def _metric(self, parent, title, value, note):
         card = tk.Frame(parent, bg=COLORES["panel"], highlightbackground=COLORES["borde"], highlightthickness=1, padx=12, pady=7)
@@ -367,6 +481,7 @@ class IATradingUI(tk.Tk):
                 self.iter_value.configure(text=f"{self.iteration:04d}")
                 self.last_action = m.group(2)
                 self.action_value.configure(text=self.last_action[:18])
+                self._refresh_activity_chart()
         if "Detención ordenada" in line or "Detenido por el usuario" in line:
             self._set_agent_state("Detenido")
         if "Se superó el límite" in line:

@@ -217,6 +217,10 @@ class IATradingUI(tk.Tk):
         self.model_value = self._panel_value(op_rows, "Modelo qwen2.5:3b", "Comprobando disponibilidad…", 0, 1)
         self.gpu_value = self._panel_value(op_rows, "Aceleración", "Consultando ollama ps…", 1, 0)
         self.disk_value = self._panel_value(op_rows, "Espacio local", "Límite: 2 GB", 1, 1)
+        self.cpu_value = self._panel_value(op_rows, "CPU", "— %", 2, 0)
+        self.memory_value = self._panel_value(op_rows, "Memoria", "— GB", 2, 1)
+        self.network_value = self._panel_value(op_rows, "Red", "Comprobando…", 3, 0)
+        self.process_value = self._panel_value(op_rows, "Agente", "Detenido", 3, 1)
         self.operational_rows = op_rows
         self.operational_rows.pack_forget()
 
@@ -250,12 +254,18 @@ class IATradingUI(tk.Tk):
         self.activity_summary = tk.Label(analytics, text="Cargando resumen…", bg=COLORES["panel"],
                                          fg=COLORES["suave"], font=("Segoe UI", 9), justify="left", anchor="w")
         self.activity_summary.pack(fill="x", padx=14, pady=(0, 3))
+        self.result_summary = tk.Label(analytics, text="Último resultado: sin datos", bg=COLORES["panel"],
+                                       fg=COLORES["texto"], font=("Segoe UI Semibold", 9), justify="left", anchor="w")
+        self.result_summary.pack(fill="x", padx=14, pady=(0, 3))
+        self.chart_units = tk.Label(analytics, text="Eje X: periodo · Eje Y: ciclos (informes conservados)",
+                                    bg=COLORES["panel"], fg=COLORES["suave"], font=("Segoe UI", 8), anchor="w")
+        self.chart_units.pack(fill="x", padx=14, pady=(0, 2))
         self.activity_chart = tk.Canvas(analytics, height=150, bg="#0d131a", highlightthickness=0)
         self.activity_chart.pack(fill="x", padx=12, pady=(0, 10))
         self.activity_chart.bind("<Configure>", lambda _event: self._draw_activity_chart())
         self._refresh_activity_chart()
-        analytics.pack_forget()
-        self.chart_toggle = ttk.Button(toggles, text="＋ Actividad y datos", style="Stop.TButton",
+        # El gráfico queda visible al abrir; los datos técnicos secundarios siguen plegados.
+        self.chart_toggle = ttk.Button(toggles, text="− Actividad y datos", style="Stop.TButton",
                                        command=self._toggle_chart)
         self.chart_toggle.pack(side="left", padx=(7, 0))
 
@@ -356,7 +366,53 @@ class IATradingUI(tk.Tk):
             text=(f"Informes conservados: {len(timestamps)} ciclos · Precios: {sessions:,} jornadas × {assets} activos "
                   f"({cells:,} observaciones con dato) · Experimentos guardados: {experiments:,}. "
                   "Los ciclos reflejan los informes que conserva la poda actual.").replace(",", "."))
+        self.chart_units.configure(text={
+            "Día": "Eje X: fecha (últimos 14 días) · Eje Y: ciclos/día (informes conservados)",
+            "Hora": "Eje X: hora local (00–23) · Eje Y: ciclos/hora (informes conservados)",
+            "Mes": "Eje X: mes (últimos 12) · Eje Y: ciclos/mes (informes conservados)",
+        }.get(self.chart_period.get(), "Eje X: periodo · Eje Y: ciclos"))
+        self._refresh_result_summary()
         self._draw_activity_chart(timestamps)
+
+    def _refresh_result_summary(self):
+        path = BASE / "datos" / "experimentos.csv"
+        try:
+            with path.open("r", encoding="utf-8-sig", newline="") as stream:
+                rows = list(csv.DictReader(stream))
+            if not rows:
+                self.result_summary.configure(text="Último resultado: todavía no hay experimentos registrados.")
+                return
+            item = rows[-1]
+            strategy = float(item.get("sharpe_test") or 0)
+            benchmark = float(item.get("sharpe_bh_test") or 0)
+            verdict = "por encima" if strategy > benchmark else "por debajo o igual a"
+            self.result_summary.configure(text=(
+                f"Último experimento: {item.get('accion','?')} · {item.get('ticker','?')} · "
+                f"Sharpe OOS {strategy:.3f} {verdict} benchmark {benchmark:.3f} · "
+                f"{item.get('cambios_test','?')} cambios · costes comisión {item.get('comision','?')} + "
+                f"slippage {item.get('slippage','?')}. Exploratorio; no es señal de inversión."))
+        except (OSError, ValueError, csv.Error):
+            self.result_summary.configure(text="Último resultado: CSV de experimentos no disponible o ilegible.")
+
+    def _refresh_machine_stats(self):
+        if not self.winfo_exists():
+            return
+        threading.Thread(target=self._read_machine_stats, daemon=True).start()
+        self.after(10000, self._refresh_machine_stats)
+
+    def _read_machine_stats(self):
+        script = ("$cpu=(Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average; "
+                  "$os=Get-CimInstance Win32_OperatingSystem; "
+                  "$used=($os.TotalVisibleMemorySize-$os.FreePhysicalMemory)/1MB; "
+                  "$total=$os.TotalVisibleMemorySize/1MB; "
+                  "[pscustomobject]@{cpu=[math]::Round($cpu,1);used=[math]::Round($used,2);total=[math]::Round($total,2)}|ConvertTo-Json -Compress")
+        try:
+            r = subprocess.run(["powershell.exe", "-NoProfile", "-Command", script], capture_output=True,
+                               text=True, timeout=8, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            data = json.loads(r.stdout)
+            self.events.put(("machine", json.dumps(data)))
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError):
+            self.events.put(("machine", "{}"))
 
     def _draw_activity_chart(self, timestamps=None):
         if not hasattr(self, "activity_chart"):
@@ -513,6 +569,7 @@ class IATradingUI(tk.Tk):
                 self.last_action = m.group(2)
                 self.action_value.configure(text=self.last_action[:18])
                 self._refresh_activity_chart()
+        self.after(1500, self._refresh_machine_stats)
         if "Detención ordenada" in line or "Detenido por el usuario" in line:
             self._set_agent_state("Detenido")
         if "Se superó el límite" in line:
@@ -606,7 +663,7 @@ class IATradingUI(tk.Tk):
                 if self.agent_state != "Detenido" and not self.agent_state.startswith(("Detenido ·", "Pausado ·")):
                     self._set_agent_state("Detenido" if value == "0" else f"Detenido · salida {value}")
                 self._append_log(f"Proceso finalizado (código {value}).")
-            elif kind in ("health", "usage"):
+            elif kind in ("health", "usage", "machine"):
                 self._handle_extra_event(kind, value)
         self.after(150, self._drain_events)
 
@@ -648,7 +705,16 @@ class IATradingUI(tk.Tk):
             self.disk_value.configure(text="No disponible")
 
     def _handle_extra_event(self, kind: str, value: str):
-        if kind == "health":
+        if kind == "machine":
+            try:
+                data = json.loads(value)
+                self.cpu_value.configure(text=f"{float(data['cpu']):.1f} % uso")
+                self.memory_value.configure(text=f"{float(data['used']):.2f} / {float(data['total']):.2f} GB")
+            except (ValueError, KeyError, TypeError):
+                self.cpu_value.configure(text="No disponible")
+                self.memory_value.configure(text="No disponible")
+            self.process_value.configure(text=("Activo · PID " + str(self.process.pid)) if self.process and self.process.poll() is None else "Detenido")
+        elif kind == "health":
             if value.startswith("connected|"):
                 self.offline_checks = 0
                 self.ollama_ok = True

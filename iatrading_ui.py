@@ -96,8 +96,8 @@ class IATradingUI(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("IATRADING · Centro de operaciones")
-        self.geometry("1450x980")
-        self.minsize(1100, 780)
+        self.geometry("1450x1180")
+        self.minsize(1100, 900)
         self.configure(bg=COLORES["fondo"])
         self.process: subprocess.Popen | None = None
         self.events: queue.Queue[tuple[str, str]] = queue.Queue()
@@ -167,6 +167,7 @@ class IATradingUI(tk.Tk):
 
         cards = ttk.Frame(outer)
         cards.pack(fill="x", pady=(0, 8))
+        self.metric_cards = cards
         self.iter_value = self._metric(cards, "ITERACIÓN", "—", "Último ciclo registrado")
         self.action_value = self._metric(cards, "ACTIVIDAD", "En espera", "Acción reportada por el agente")
         logical = os.cpu_count() or 1
@@ -188,6 +189,7 @@ class IATradingUI(tk.Tk):
 
         self.resource_panel = self._build_resource_controls(outer, logical)
         self.resource_panel.pack_forget()
+        self.metric_cards.pack_forget()
 
         mid = ttk.Frame(outer)
         mid.pack(fill="x", pady=(0, 8))
@@ -229,8 +231,12 @@ class IATradingUI(tk.Tk):
         self.sources_toggle = ttk.Button(toggles, text="＋ Fuentes", style="Stop.TButton",
                                          command=self._toggle_sources)
         self.sources_toggle.pack(side="left", padx=(7, 0))
+        self.metrics_toggle = ttk.Button(toggles, text="＋ Resumen y recursos", style="Stop.TButton",
+                                         command=self._toggle_metrics)
+        self.metrics_toggle.pack(side="left", padx=(7, 0))
 
         analytics = tk.Frame(outer, bg=COLORES["panel"], highlightbackground=COLORES["borde"], highlightthickness=1)
+        self.analytics_panel = analytics
         analytics.pack(fill="x", pady=(0, 8))
         analytics_head = tk.Frame(analytics, bg=COLORES["panel"])
         analytics_head.pack(fill="x", padx=12, pady=(7, 3))
@@ -248,6 +254,10 @@ class IATradingUI(tk.Tk):
         self.activity_chart.pack(fill="x", padx=12, pady=(0, 10))
         self.activity_chart.bind("<Configure>", lambda _event: self._draw_activity_chart())
         self._refresh_activity_chart()
+        analytics.pack_forget()
+        self.chart_toggle = ttk.Button(toggles, text="＋ Actividad y datos", style="Stop.TButton",
+                                       command=self._toggle_chart)
+        self.chart_toggle.pack(side="left", padx=(7, 0))
 
         log_panel = self._panel(outer, "Registro de actividad", "Mensajes en vivo: inicio, acciones, resultados y errores.")
         self._log_panel = log_panel
@@ -255,7 +265,7 @@ class IATradingUI(tk.Tk):
         log_wrap = tk.Frame(log_panel, bg=COLORES["panel"], padx=14, pady=0)
         log_wrap.pack(fill="both", expand=True, pady=(0, 14))
         self.log = tk.Text(log_wrap, bg="#0d131a", fg="#c7d5e4", insertbackground="white", relief="flat",
-                           font=("Cascadia Code", 10), wrap="word", padx=12, pady=8, height=36, state="disabled")
+                           font=("Cascadia Code", 10), wrap="word", padx=12, pady=8, height=52, state="disabled")
         scroll = ttk.Scrollbar(log_wrap, orient="vertical", command=self.log.yview)
         self.log.configure(yscrollcommand=scroll.set)
         self.log.pack(side="left", fill="both", expand=True)
@@ -292,6 +302,27 @@ class IATradingUI(tk.Tk):
         else:
             self.source_rows.pack(fill="x")
             self.sources_toggle.configure(text="− Fuentes")
+
+    def _toggle_metrics(self):
+        if self.metric_cards.winfo_manager():
+            self.metric_cards.pack_forget()
+            self.metrics_toggle.configure(text="＋ Resumen y recursos")
+            if self.resource_panel.winfo_manager():
+                self.resource_panel.pack_forget()
+                self.resources_toggle.configure(text="＋ Recursos y límites")
+        else:
+            self.metric_cards.pack(fill="x", pady=(0, 8), before=self._log_panel)
+            self.resource_panel.pack(fill="x", pady=(0, 8), before=self._log_panel)
+            self.metrics_toggle.configure(text="− Resumen y recursos")
+            self.resources_toggle.configure(text="− Recursos y límites")
+
+    def _toggle_chart(self):
+        if self.analytics_panel.winfo_manager():
+            self.analytics_panel.pack_forget()
+            self.chart_toggle.configure(text="＋ Actividad y datos")
+        else:
+            self.analytics_panel.pack(fill="x", pady=(0, 8), before=self._log_panel)
+            self.chart_toggle.configure(text="− Actividad y datos")
 
     def _activity_data(self):
         reports = sorted(BASE.glob("informes/informe_*.md"), key=lambda p: p.stat().st_mtime)

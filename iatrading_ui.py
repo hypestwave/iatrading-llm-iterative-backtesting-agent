@@ -156,6 +156,9 @@ class IATradingUI(tk.Tk):
         self.start_btn.pack(side="right", padx=(8, 0), pady=4)
         self.stop_btn = ttk.Button(head, text="■  Detener", style="Stop.TButton", command=self.stop_agent, state="disabled")
         self.stop_btn.pack(side="right", pady=4)
+        self.report_btn = ttk.Button(head, text="▤  Informe de activo", style="Stop.TButton",
+                                     command=self._open_report_dialog)
+        self.report_btn.pack(side="right", padx=(0, 8), pady=4)
 
         self.banner = tk.Frame(outer, bg=COLORES["panel"], highlightbackground=COLORES["borde"], highlightthickness=1)
         self.banner.pack(fill="x", pady=(0, 8))
@@ -394,6 +397,94 @@ class IATradingUI(tk.Tk):
                 f"slippage {item.get('slippage','?')}. Exploratorio; no es señal de inversión."))
         except (OSError, ValueError, csv.Error):
             self.result_summary.configure(text="Último resultado: CSV de experimentos no disponible o ilegible.")
+
+    def _open_report_dialog(self):
+        dialog = tk.Toplevel(self)
+        dialog.title("Informe de resultados por activo")
+        dialog.configure(bg=COLORES["panel"])
+        dialog.resizable(False, False)
+        dialog.transient(self)
+        box = tk.Frame(dialog, bg=COLORES["panel"], padx=18, pady=16)
+        box.pack(fill="both", expand=True)
+        tk.Label(box, text="Generar informe de investigación", bg=COLORES["panel"], fg=COLORES["texto"],
+                 font=("Segoe UI Semibold", 12)).pack(anchor="w", pady=(0, 10))
+        tk.Label(box, text="Activo / ticker", bg=COLORES["panel"], fg=COLORES["suave"]).pack(anchor="w")
+        ticker_var = tk.StringVar(value="SPY")
+        ticker_entry = ttk.Entry(box, textvariable=ticker_var, width=24)
+        ticker_entry.pack(anchor="w", pady=(3, 9))
+        tk.Label(box, text="Mercado / contexto (descriptivo)", bg=COLORES["panel"], fg=COLORES["suave"]).pack(anchor="w")
+        market_var = tk.StringVar(value="ETF / mercado estadounidense")
+        ttk.Entry(box, textvariable=market_var, width=42).pack(anchor="w", pady=(3, 12))
+        ttk.Button(box, text="Generar Markdown", style="Accent.TButton",
+                   command=lambda: self._generate_asset_report(ticker_var.get(), market_var.get(), dialog)).pack(anchor="w")
+
+    def _generate_asset_report(self, ticker, market, dialog):
+        ticker = ticker.strip().upper()
+        market = market.strip() or "No especificado"
+        if not ticker or any(ch not in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-^=" for ch in ticker):
+            messagebox.showerror("Ticker no válido", "Escribe un ticker simple, por ejemplo SPY o BTC-USD.", parent=dialog)
+            return
+        path = BASE / "datos" / "experimentos.csv"
+        rows = []
+        try:
+            with path.open("r", encoding="utf-8-sig", newline="") as stream:
+                rows = [r for r in csv.DictReader(stream) if r.get("ticker", "").upper() == ticker]
+        except (OSError, csv.Error, UnicodeError):
+            pass
+        prices_path = BASE / "datos" / "precios.csv"
+        price_info = "Sin serie de precios local para este ticker."
+        if prices_path.exists():
+            try:
+                with prices_path.open("r", encoding="utf-8-sig", newline="") as stream:
+                    reader = csv.DictReader(stream)
+                    rows_px = [r for r in reader if ticker in r and (r.get(ticker) or "").strip()]
+                if rows_px:
+                    first, last = rows_px[0], rows_px[-1]
+                    price_info = (f"Observaciones diarias disponibles: {len(rows_px)}. "
+                                  f"Rango local: {next(iter(first.values()))} a {next(iter(last.values()))}.")
+            except (OSError, csv.Error, UnicodeError):
+                pass
+        lines = [f"# Informe de investigación: {ticker}", "", f"**Mercado/contexto:** {market}",
+                 f"**Generado:** {datetime.now():%Y-%m-%d %H:%M}", "", "## Cobertura de datos", price_info,
+                 "", "## Backtests guardados"]
+        if not rows:
+            lines += ["No hay backtests guardados para este activo. No se generan proyecciones numéricas."]
+        else:
+            lines.append(f"Experimentos encontrados: {len(rows)}. Las métricas siguientes son retrospectivas y exploratorias.")
+            lines.append("")
+            lines.append("| Fecha | Técnica | Parámetros | Sharpe OOS | Sharpe benchmark | CAGR OOS | Drawdown máx. | Cambios |")
+            lines.append("|---|---|---|---:|---:|---:|---:|---:|")
+            for r in rows[-20:]:
+                lines.append(f"| {r.get('fecha','')} | {r.get('accion','')} | {r.get('params','')} | {r.get('sharpe_test','')} | {r.get('sharpe_bh_test','')} | {r.get('ret_anual_test','')} | {r.get('max_dd_test','')} | {r.get('cambios_test','')} |")
+            try:
+                latest = rows[-1]
+                cagr = float(latest.get("ret_anual_test", ""))
+                vol = float(latest.get("vol_test", "")) if latest.get("vol_test") else None
+                lines += ["", "## Escenarios matemáticos hipotéticos", ""
+                          "No son pronósticos ni recomendaciones. Son ejemplos de capitalización a 1, 3 y 5 años "
+                          "usando el CAGR histórico del último backtest como supuesto constante; ignoran cambios de régimen, "
+                          "impuestos, liquidez y riesgo de pérdida. El CAGR pasado no estima de forma fiable el retorno futuro.", "",
+                          f"Supuesto histórico usado: CAGR OOS = {cagr:.2%}.", "", "| Horizonte | Factor hipotético sobre capital inicial |", "|---:|---:|"]
+                for years in (1, 3, 5):
+                    factor = (1 + cagr) ** years if 1 + cagr > 0 else 0
+                    lines.append(f"| {years} año{'s' if years != 1 else ''} | {factor:.3f}× |")
+                if vol is not None:
+                    lines.append(f"Volatilidad anualizada registrada: {vol:.2%}.")
+            except (ValueError, TypeError):
+                lines += ["", "## Escenarios", "No hay CAGR OOS numérico válido; no se generan escenarios."]
+        lines += ["", "## Lectura y límites", ""
+                  "El backtest compara ventanas históricas fuera de muestra y no valida una estrategia para operar dinero real. "
+                  "Comprueba consistencia por ventana, benchmark, costes, actividad, datos intactos y paper trading antes de cualquier decisión."]
+        folder = BASE / "informes"
+        folder.mkdir(exist_ok=True)
+        output = folder / f"informe_activo_{ticker}_{datetime.now():%Y%m%d_%H%M%S}.md"
+        output.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        self._append_log(f"Informe de investigación generado: {output.name}")
+        dialog.destroy()
+        try:
+            os.startfile(str(output))
+        except (AttributeError, OSError):
+            messagebox.showinfo("Informe generado", f"Guardado en {output}")
 
     def _refresh_machine_stats(self):
         if not self.winfo_exists():

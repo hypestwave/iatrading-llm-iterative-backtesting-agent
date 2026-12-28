@@ -119,6 +119,7 @@ class IATradingUI(tk.Tk):
         self._styles()
         self._build()
         self._load_saved_progress()
+        self._load_saved_activity()
         self._refresh_sources()
         self._check_ollama()
         self.after(150, self._drain_events)
@@ -586,6 +587,35 @@ class IATradingUI(tk.Tk):
                 self.iter_value.configure(text=f"{number:04d}")
         except (OSError, ValueError, AttributeError):
             pass
+
+    def _load_saved_activity(self):
+        """Muestra al abrir la app el estado y el informe ya guardados en disco."""
+        try:
+            state = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            self._append_log(f"Estado recuperado: iteración {state.get('iteracion', '—')}.")
+            output = str(state.get("ultima_salida", "")).strip()
+            if output:
+                self._append_log("Última salida real guardada:")
+                for line in output.splitlines():
+                    self._append_log(line)
+            invalid = sum(1 for item in state.get("acciones_recientes", [])
+                          if "Acción inválida" in str(item.get("resultado", "")))
+            if invalid:
+                self._append_log(f"Diagnóstico: {invalid} de las últimas acciones guardadas fueron inválidas; revisar selección de acciones del planificador.")
+            report = BASE / "informes" / f"informe_{int(state.get('iteracion', 0)):04d}.md"
+            if report.exists():
+                text = report.read_text(encoding="utf-8", errors="replace")
+                real = re.search(r"## Resultado real\s*```\s*\n(.*?)\n```", text, re.S)
+                interpretation = re.search(r"## Interpretación del modelo \(no verificada\)\s*\n(.*?)(?=\n## |\Z)", text, re.S)
+                if real:
+                    self._append_log(f"Informe {report.name} · resultado real:")
+                    for line in real.group(1).splitlines():
+                        self._append_log(line)
+                if interpretation and interpretation.group(1).strip():
+                    self._append_log("Interpretación del modelo (no verificada):")
+                    self._append_log(interpretation.group(1).strip())
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            self._append_log(f"No se pudo cargar el estado/informe guardado: {exc}")
 
     def _set_agent_state(self, state: str):
         self.agent_state = state
